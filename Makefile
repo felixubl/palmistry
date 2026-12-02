@@ -1,9 +1,9 @@
 CXX ?= c++
 CXXFLAGS ?= -O3 -mcpu=native -std=c++17 -Wall -Wextra
 
-.PHONY: all run test bench bench-threads clean
+.PHONY: all run test bench bench-threads compact clean
 
-all: build/eval build/test build/bench build/bench_threads
+all: build/eval build/test build/bench build/bench_threads build/compact
 
 build:
 	mkdir -p build
@@ -20,6 +20,9 @@ build/bench: bench.cpp evaluator.hpp | build
 build/bench_threads: bench_threads.cpp evaluator.hpp | build
 	$(CXX) $(CXXFLAGS) bench_threads.cpp -o $@
 
+build/compact: compact/bench.cpp compact/compact.hpp evaluator.hpp | build
+	$(CXX) -O3 -mcpu=native -std=c++20 -Wall -Wextra compact/bench.cpp -o $@
+
 run: build/eval
 	./build/eval
 
@@ -31,6 +34,9 @@ bench: build/bench
 
 bench-threads: build/bench_threads
 	./build/bench_threads
+
+compact: build/compact
+	./build/compact
 
 clean:
 	rm -rf build

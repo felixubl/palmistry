@@ -91,11 +91,12 @@ a scheduler that quietly dropped work would simply look faster.
 Requires arm64. The flush test and the batch path use NEON.
 
 ```
-make            # builds eval, test and both benches into build/
+make            # builds eval, test, compact and both benches into build/
 make run        # a handful of illustrative hands
 make test       # exhaustive correctness, a few seconds
 make bench      # both workloads, both entry points
 make bench-threads   # thread scaling, both entry points, both schedulers
+make compact    # exhaustive check and benchmark for compact/compact.hpp
 ```
 
 Pass seven cards as rank then suit, suits being `cdhs`:
@@ -563,6 +564,64 @@ branchless instruction sequences or tighter hash keys at compile time (like
 AlphaDev), or approximating *pre-river* equity on the flop and turn, where exact
 evaluation means rolling out `C(45, 2)` to `C(48, 4)` runouts and the expected win
 rate is a smooth function that a small network can approximate in one pass.
+
+Testing offline search on this evaluator turned up a small concrete win: a
+simulated-annealing circuit search over ARM64's bitwise instructions found a 9-op
+depth-3 network for `(ones, twos, threes, quads)` using three `BSL`/`BIF`
+bitwise-select instructions instead of the 10-op AND/OR network in `evaluator.hpp`.
+That shaves one vector op per eight hands (~0.5% faster in `evaluate_batch`, and
+used directly in `compact/compact.hpp`). On the LUT side, equivalence-aware key
+search trimmed the 130 KB table to 128 KB (`16 KB` offsets + `96 KB` XOR table +
+`16 KB` flush), which sits close to the floor imposed by having 49,205 distinct
+7-card rank multisets.
+
+## Compact evaluators
+
+If you want something tiny you can drop into another project rather than a
+two-pass NEON kernel, [`compact/compact.hpp`](compact/compact.hpp) collects five
+minimal zero-table evaluators using the exact same `Hand` and `Score` formats.
+`make compact` verifies every one of them bit-for-bit against all 133,784,560
+hands and benchmarks them together against `evaluator.hpp`.
+
+![Code size vs throughput for compact zero-table evaluators](assets/compact_frontier.svg)
+
+Measured on Apple M4 Pro (`make compact`, 128k random hands x 128 passes, medians
+of 11 alternating rounds):
+
+| evaluator | LOC | portability | `.text` | median Mhand/s | best Mhand/s | ns/hand |
+|---|---:|---|---:|---:|---:|---:|
+| `eval_micro14` | 14 | pure C++ (no SIMD, no popcount) | 472 B | 338 | 345 | 2.96 |
+| `eval_fpu_portable` | 17 | pure C++20 (zero `__builtin_*`) | 544 B | 311 | 317 | 3.22 |
+| `eval_compact_scalar` | 21 | arm64 NEON flush + scalar body | 448 B | 389 | 398 | 2.57 |
+| **`eval_autovec`** | **28** | **pure standard C++20 (`<bit>`)** | — | **927** | **969** | **1.08** |
+| `eval_tiny_neon_batch` | 38 | single-pass branchless NEON | — | 968 | 1009 | 1.03 |
+| `palmistry`, `evaluate` | 110 | arm64 NEON flush + scalar | — | 426 | 433 | 2.35 |
+| `palmistry`, `evaluate_batch` | 220 | two-pass deferred NEON | — | 1562 | 1664 | 0.64 |
+
+Three small tricks make these shrink without losing much speed:
+
+- **Borrow-guarded flush detection (`eval_micro14`).** Instead of popcounting four
+  suits, setting bit 15 of every 16-bit lane blocks borrows across suit boundaries,
+  so running `f &= (f | 0x8000800080008000ull) - 0x0001000100010001ull` four times
+  strips the lowest four cards from every suit at once. Any suit with five or more
+  cards stays non-zero, and its remaining bit count (1, 2 or 3) tells the flush
+  trim loop how many low cards to drop. That gives a 14-line, 472-byte evaluator
+  with no popcount and no SIMD that still runs faster than `ACE_eval` (209 Mhand/s)
+  and `phevaluator` (97 Mhand/s).
+- **Using the FPU normalizer as `clz` (`eval_fpu_portable`).** Converting a
+  13-bit positive integer to an IEEE-754 `float` puts `127 + floor(log2(x))` into
+  exponent bits 23..30, so `(std::bit_cast<uint32_t>(float(x)) >> 23) - 127` gives
+  the highest set bit using the floating-point unit's own hardware normalizer.
+  Paired with a three-ternary suit finder, that removes every `__builtin_*` call
+  and still runs at 311 Mhand/s.
+- **Auto-vectorizing pure C++20 (`eval_autovec`).** Reading the input hands as
+  strided `uint16_t` lanes (`p[4*i + 0..3]`), keeping every intermediate in
+  `uint16_t` with standard `<bit>` (`std::popcount`, `std::countl_zero`), using
+  the 9-op bitwise-mux multiplicity network `(s & a) | (~s & b)`, and writing the
+  packed score out as two `uint16_t` halfwords lets Clang vectorize the whole loop
+  into `ld4.8h` + `cnt.16b` + `bif.16b` + `st2.8h` with zero intrinsics. At 28
+  lines and 927 Mhand/s (969 peak), it is faster than `SKPokerEval` (615 Mhand/s,
+  172 KB table) and works on x86 as well as arm64.
 
 ## Correctness
 
