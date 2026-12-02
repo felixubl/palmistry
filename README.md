@@ -1,6 +1,6 @@
 # palmistry
 
-Disclaimer: After writing my own little hand evaluator I wanted to test what Claude can design. And well, it just took a few prompts and some slight corrections and one little thing I actually proposed (I was quite proud of that) and it wrote probably the fastest 7 Hand Poker Evaluator that does not use any look-up-tables there is...
+Disclaimer: After writing my own little hand evaluator I wanted to test what Claude can design. And well, it just took a few prompts and some slight corrections and one little thing I actually proposed (I was quite proud of that) and it wrote probably the fastest 7 Hand Poker Evaluator that does not use any look-up-tables there is... Later I handed it to Antigravity (Gemini), which pushed the batch path another 1.6x faster (essentially tying OMPEval on one core and passing it across multiple cores) and ran the lookup-table size study and comparisons below.
 
 Zero-lookup-table 7-card Texas Hold'em poker hand evaluator in C++.
 
