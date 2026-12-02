@@ -11,13 +11,12 @@ lives in a single 64-bit integer, and both its category and its kickers are
 extracted by bit manipulation on that one word.
 
 It evaluates about **380–420 million hands per second** one hand at a time on one core
-of an Apple M4 Pro, about **1550–1590 million per second** when hands arrive in bulk,
-through a two-pass eight-wide NEON path that produces bit-identical scores (matching
-[OMPEval](https://github.com/zekyll/OMPEval)'s ~200 KB table on a single core), and
-**14.3–15.2 billion hands per second** across all fourteen cores — overtaking both
-OMPEval (+17%) and a custom L1-resident 130 KB table (+10%) under multicore
-streaming. As far as I can measure that makes it the fastest table-free 7-card
-evaluator available.
+of an Apple M4 Pro, about **1550–1590 million per second** when hands arrive in bulk
+through a two-pass eight-wide NEON path that produces bit-identical scores, and
+**14.3–15.2 billion hands per second** across all fourteen cores. On one core that
+virtually ties [OMPEval](https://github.com/zekyll/OMPEval)'s ~200 KB table; across
+all cores it pulls ahead of both OMPEval and a custom 130 KB L1 table. As far as I
+can measure that makes it the fastest table-free 7-card evaluator available.
 
 The techniques it uses are mostly not mine. See [Prior art](#prior-art) at the
 bottom, which is the most important section in this file.
@@ -352,12 +351,12 @@ scores you throw away costs a great deal. The cheap branches stay.
 
 Hold onto that result, because the next section turns it upside down.
 
-### Eight hands at once, where branchless + deferred rare wins
+### Eight hands at once, and deferring the rare hands
 
 `evaluate_batch` runs the same evaluator eight hands wide in NEON and is about 4x
 faster per hand than the scalar path. Nothing about the poker logic changes: every
 step is bitwise work on 13-bit rank masks, and an AND does not care whether the
-register holds one hand or eight side by side. Four ideas make it fly.
+register holds one hand or eight side by side. Three ideas make it fast.
 
 **The transpose costs one instruction.** Vector code wants one register holding the
 clubs of eight different hands, another the diamonds, and so on. That is the
@@ -373,39 +372,35 @@ That only falls out because a hand's four suit lanes are contiguous 16-bit words
 which was chosen so that a card's code is its own bit index. The batch path is
 collecting a dividend on a decision made for an unrelated reason.
 
-One instruction is not the same as free: feeding the same deferred-rare kernel four
-*already* transposed suit-major arrays through four plain `vld1q_u16` measures
-about **10% faster** (~1720 Mhand/s vs ~1560 Mhand/s). A caller that generates its
-own hands (such as an equity simulator) can store them suit-major to claim that
-gain; the public API takes ordinary `Hand`s so callers do not have to manage four
-arrays.
+One instruction is not the same as free: feeding the same kernel four *already*
+transposed suit-major arrays through four plain `vld1q_u16` measures about **10%
+faster** (~1720 Mhand/s vs ~1560 Mhand/s). A caller that generates its own hands
+(such as an equity simulator) can store them suit-major to claim that gain; the
+public API takes ordinary `Hand`s so callers do not have to manage four arrays.
 
-**Two-pass branchless deferred-rare removes both wasted work and branch mispredicts.**
-In a single-pass eight-wide kernel, guarding the flush block (`widest >= 5`) still
-mispredicts on `1 - 0.9694^8 = 22%` of random batches, while full house (2.60%) and
-quads (0.17%) execute ~19 NEON instructions on 100% of batches for only 2.76% of
-hands. Instead, `evaluate_batch` walks L1-resident chunks of 1024 hands in two passes:
+**Rare hands are pushed into a second pass.** In a single-pass eight-wide kernel,
+branching around flushes still mispredicts on `1 - 0.9694^8 = 22%` of random
+batches, because it only takes one flush in eight to trip the guard. Full houses
+(2.60%) and quads (0.17%) have the opposite problem: running them inline wastes
+about nineteen vector instructions on every batch for under 3% of hands.
 
-1. **Pass 1 (100% branchless):** scores High Card, One Pair, Two Pair, Trips and
-   Straight (94.2% of hands) directly into `out`. Suit counts (each `0..7`) are
-   packed two suits per register with `vpaddq_u8` and tested for `>= 5` on the
-   integer ALU via `(cm64 + 0x0303...) & 0x0808...`; full house and quads are
-   detected via `vqmovn_u16((threes & has_pair_lo) | quads)`. Flagged batch
-   indices are appended branchlessly into two separate stack queues (`n += (mask != 0)`).
-2. **Pass 2 (separate typed queues, compacted into NEON 8-wide):** keeping
-   Flush/Straight Flush (3.06%) separate from Full House/Quads (2.76%) avoids a
-   53/47 branch mispredict between them. Each queue gathers only its rare hands
-   (still hot in L1) and scores them eight at a time with dedicated NEON kernels
-   (`evaluate8_known_flush`, `evaluate8_known_fhq`), falling back to specialized
-   scalar helpers for the `<8` remainder.
+Instead, `evaluate_batch` works through 1024-hand chunks (small enough to stay in
+L1) in two passes. Pass 1 is completely branchless and scores everything except
+flushes, full houses and quads (94.2% of hands) straight into the output array. At
+the same time it appends any batch containing a flush or a full house/quads onto
+two small stack queues without branching (`n += (mask != 0)`). Pass 2 then walks
+each queue separately, gathers only the flagged hands, and runs them eight at a time
+through dedicated NEON kernels (`evaluate8_known_flush` and `evaluate8_known_fhq`),
+falling back to small scalar helpers for the last few hands. Keeping the two queues
+separate matters: mixing flushes (3.06%) and full houses/quads (2.76%) in one queue
+introduces a roughly 50/50 branch in Pass 2 and costs about 250 Mhand/s.
 
-**Packing scores stays in 16-bit lanes.** Instead of widening `category`, `primary`,
-and `secondary` to two `uint32x4_t` vectors (11 ops + 2 `st1`s), `vstore_scores`
-builds the low and high halfwords with two shift-left-inserts (`vsliq_n_u16`) and
-interleaves them directly to memory with `vst2q_u16` (3 ops + 1 `st2`). Together
-with the NEON subtrahend trick for `secondary` (`trimmed & (trimmed + no_3p)`) and
-zero-shift straight extraction (`0x4000 >> clz(tops)`), this cuts the hot loop by
-over 15 instructions per 8 hands.
+**Packing scores stays in 16-bit lanes.** Widening `category`, `primary` and
+`secondary` into two 32-bit vectors takes eleven ops and two stores. `vstore_scores`
+stays in 16-bit lanes instead, builds the low and high halfwords with two
+shift-left-inserts (`vsliq_n_u16`), and interleaves them straight into memory with a
+single `vst2q_u16`. Combined with a zero-shift straight extractor
+(`0x4000 >> clz(tops)`), that shaves over fifteen instructions off every eight hands.
 
 The two paths are one algorithm, so `make test` cross-checks every one of the
 133,784,560 scores from the batch path against the scalar path, and only then
@@ -414,7 +409,7 @@ handles any remainder under eight.
 
 ## Performance, honestly
 
-![Zero-LUT vs. Lookup Tables: The 0 B to 268 MB Pareto Frontier and Multicore Crossover](assets/pareto_crossover.svg)
+![Throughput vs lookup table size and multi-core streaming crossover](assets/pareto_crossover.svg)
 
 All five evaluators below were cloned, rebuilt and run in **one process, on the same
 hands, alternating**, best of 5. Every evaluator gets its own preferred prebuilt
@@ -423,10 +418,9 @@ hands, so nothing is measuring memory bandwidth. Built with `-flto`, because ACE
 phevaluator live in separate translation units and would otherwise pay a real call
 per hand while the header-inline evaluators do not.
 
-Reproduce everything in this section — all four external rivals, the LUT-size
-spectrum, and the 1→14-core streaming crossover — with `compare/run.sh`, which clones
-the four repositories, builds them and runs the harness. It is not a `make` target
-because it needs the network.
+Reproduce everything in this section and the next with `compare/run.sh`, which
+clones the four external repositories, builds them and runs the harness. It is not a
+`make` target because it needs the network.
 
 | evaluator | Mhand/s | ns/hand | table |
 |---|---:|---:|---:|
@@ -438,8 +432,8 @@ because it needs the network.
 | [phevaluator](https://github.com/HenryRLee/PokerHandEvaluator) | 97 | 10.28 | ~150 KB |
 
 Agreement was checked, not assumed: zero category disagreements against ACE over
-131,072 hands, and zero *ordering* disagreements against all rivals (and against our
-custom 130 KB LUT below) over 4M random hand pairs. Ordering rather than equality is
+131,072 hands, and zero *ordering* disagreements against every rival (and against
+the 130 KB table below) over 4M random hand pairs. Ordering rather than equality is
 the right test, since every evaluator encodes its scores differently and only the
 induced order has to match. A fast wrong answer is not a result.
 
@@ -448,100 +442,90 @@ names `ace_eval_decompress.c` as the fastest; that is also the table-free one, a
 it measured 3.4x its siblings here, so the choice is not close. SKPokerEval uses
 `SevenEval::GetRank`, and phevaluator exposes one 7-card function.
 
-Four things worth taking from that table.
+Three things worth taking from that table.
 
 **Against the other table-free evaluator, this one is 2.0x faster one hand at a
 time and 7.6x faster in bulk.** ACE's own published figure is 72 Mhps, measured on
 a 2012 mobile i5, so it needed re-running on the same hardware to mean anything.
 
 **Against the fastest existing table-based evaluator, `evaluate_batch` is now
-virtually tied on one core (1587 vs 1606 Mhand/s, 98.8% of OMPEval's speed) with
-zero bytes of tables.** The earlier single-pass NEON batch path trailed OMPEval by
-1.5x (1018 vs 1560). Moving to the two-pass branchless deferred-rare kernel closed
-that gap almost to zero on one core — and as the multicore crossover below shows,
-reverses it completely past five threads.
+basically tied on one core (1587 vs 1606 Mhand/s) with zero bytes of tables.** The
+earlier single-pass NEON version trailed OMPEval by 1.5x (1018 vs 1560). Moving the
+rare hands into a second pass closed almost all of that gap on one core, and as the
+next section shows, flips it once you run across multiple cores.
 
-One honest caveat: `evaluate_batch` needs hands in blocks of eight, so a caller
-evaluating strictly one hand at a time faces 3.8x against OMPEval (421 vs 1606).
-Conversely, OMPEval has no batch API and its dependent table lookups do not
-vectorise the way pure bitwise arithmetic does.
+The honest caveat stays: `evaluate_batch` needs hands in blocks of eight, so a
+caller with strictly one hand at a time still faces 3.8x against OMPEval (421 vs
+1606). On the other hand, OMPEval has no batch API and its dependent table reads do
+not vectorise the way bit ops do.
 
-**A table-based evaluator is not automatically the faster one.** Both SKPokerEval
-(172 KB) and phevaluator (~150 KB) carry substantial tables and are **2.6x** and
-**16.4x slower** than `palmistry`'s table-free batch path (even scalar `palmistry`
-beats phevaluator by 4.3x). Both take seven separate card indices and hash/sum them
-per call, paying per card where bitboard and additive-hand representations pay per
-hand.
+**Having a table does not automatically make an evaluator faster.** SKPokerEval
+(172 KB) and phevaluator (~150 KB) both carry sizable tables and are 2.6x and 16.4x
+slower than `palmistry`'s batch path (even scalar `palmistry` is 4.3x faster than
+phevaluator). Both take seven separate card ids per call and combine them on the
+fly, so they pay per card where bitboard and additive-hand layouts pay per hand.
 
-## The LUT-size Pareto frontier (0 B to 268 MB)
+## How speed changes with table size (0 B to 268 MB)
 
-A natural follow-up question: if `0 B` of tables reaches `1587 Mhand/s`, what is the
-actual trade-off curve between **table size** and **speed** all the way from `0 B` to
-a complete dictionary of all `C(52, 7) = 133,784,560` seven-card hands (`268 MB` at
-two bytes per hand)?
+Once a zero-table evaluator hits 1587 Mhand/s, it is worth asking what the whole
+trade-off curve looks like, from 0 B all the way up to a flat dictionary of every
+7-card hand (`C(52, 7) = 133,784,560`, or 268 MB at two bytes per hand).
 
-Intuition says a full dictionary should be the speed upper bound. On modern CPUs
-with hierarchical caches, the opposite happens: throughput **peaks inside L1 cache**
-and then collapses across two hardware cliffs (L1 → L2 and L2 → DRAM).
+You might expect a full dictionary to be the speed ceiling. On a real CPU with a
+cache hierarchy it is nowhere close: throughput rises up to L1 size, then drops off
+hard once the table spills into L2 and DRAM.
 
-All entries below were measured in the same `compare/run.sh` sitting on random hands
-(128k warm hands for cache-resident evaluators; 1M distinct random hands for the
-130 MB and 268 MB DRAM-cliff models so they genuinely miss L2):
+All rows below come from the same `compare/run.sh` run on random hands (128k warm
+hands for the cache-sized evaluators; 1M distinct random hands for the 130 MB and
+268 MB models so they actually miss L2):
 
-| design | table size | cache tier | Mhand/s (1 core) | ns/hand | vs `palmistry` 0 B |
+| design | table size | sits in | Mhand/s (1 core) | ns/hand | vs `palmistry` 0 B |
 |---|---:|---|---:|---:|---:|
 | `palmistry, evaluate` (scalar) | 0 B | registers | 421 | 2.38 | 0.27x |
 | **`palmistry, evaluate_batch` (NEON)** | **0 B** | **registers** | **1587** | **0.63** | **1.00x** |
 | `palmistry` + `STRAIGHT[8192]` (scalar) | 8 KB | L1D | 552 | 1.81 | 0.35x |
-| **Eq-Class Row-Displaced LUT (scalar)** | **130 KB** | **L1D (114 KB hot)** | **1572** | **0.64** | **0.99x** |
-| **Eq-Class Row-Displaced LUT (batch4 SoA)** | **130 KB** | **L1D (114 KB hot)** | **2141** | **0.47** | **1.35x** |
+| **Eq-Class row-displaced LUT (scalar)** | **130 KB** | **L1D (114 KB hot)** | **1572** | **0.64** | **0.99x** |
+| **Eq-Class row-displaced LUT (batch4 SoA)** | **130 KB** | **L1D (114 KB hot)** | **2141** | **0.47** | **1.35x** |
 | OMPEval | ~200 KB | L1D/L2 | 1606 | 0.62 | 1.01x |
-| 1-load direct multiplicative hash (ceiling) | 4 MB | L2 | 1677 | 0.60 | 1.06x |
-| TwoPlusTwo-style 7-step state machine | 130 MB | DRAM | 27.1 | 36.92 | **0.017x (59x slower)** |
-| Flat `C(52,7)` dictionary (1-load ceiling) | 268 MB | DRAM | 290.4 | 3.44 | **0.18x (5.5x slower)** |
+| 1-load direct hash (ceiling) | 4 MB | L2 | 1677 | 0.60 | 1.06x |
+| TwoPlusTwo-style 7-step chase | 130 MB | DRAM | 27.1 | 36.92 | 0.017x (59x slower) |
+| Flat `C(52,7)` dictionary (1-load ceiling) | 268 MB | DRAM | 290.4 | 3.44 | 0.18x (5.5x slower) |
 
-Four algorithmic lessons fall directly out of this curve:
+**A full dictionary is much slower than no table at all.** Even an idealized 268 MB
+flat array (`dict[idx]`, one load per hand, pretending the combinadic index is free)
+only reaches 290 Mhand/s on random hands with 4-way unrolling: 5.5x slower than
+`palmistry` with zero bytes. The classic
+[TwoPlusTwo evaluator](https://github.com/tangentforks/TwoPlusTwoHandEvaluator)
+(130 MB, seven dependent loads per hand) drops to 27.1 Mhand/s here (19 Mhand/s on
+OMPEval's published benchmark), 59x slower than `0 B` NEON. Those huge tables look
+fast in lexicographic enumeration only because consecutive hands differ by one card
+and keep hitting the same cache lines.
 
-1. **A full dictionary is much slower than zero-LUT bit-math.** Even an *idealized*
-   `268 MB` flat table (`dict[idx]` with a single load and assuming the combinadic
-   index `0..133,784,559` is already free) runs at only `290 Mhand/s` (`3.44 ns/hand`
-   with 4-way memory-level parallelism) — **5.5x slower** than `0 B` NEON. The
-   famous [TwoPlusTwo evaluator](https://github.com/tangentforks/TwoPlusTwoHandEvaluator)
-   (`130 MB`, 7 dependent state-machine loads per hand) suffers the classic
-   random-access DRAM collapse: `27.1 Mhand/s` here (`19 Mhand/s` on OMPEval's
-   published cross-project benchmark) — **59x slower** than `0 B` NEON, despite
-   looking fast on lexicographic enumeration where consecutive hands hit the same
-   cache lines.
+**Small tables (8 KB to 32 KB) help scalar code, not SIMD.** Replacing
+`straight_bit()` with an 8 KB `STRAIGHT[8192]` array bumps scalar `palmistry` from
+421 to 552 Mhand/s (+31%). Going to 16 KB or 32 KB for straight plus top-5 kickers
+runs into the same scalar branch-mispredict wall and still sits well behind the
+zero-table batch path. ARM64 NEON has no vector gather for 13-bit indices, so
+turning eight vector lanes into eight scalar memory reads costs more than computing
+straights in four vector instructions.
 
-2. **Tiny tables (`8 KB–32 KB`) help scalar code but cannot beat `0 B` NEON.**
-   Replacing `straight_bit()` with an `8 KB` `STRAIGHT[8192]` array speeds up scalar
-   `palmistry` by **+31%** (`421 → 552 Mhand/s`). Larger `16 KB–32 KB` bitmask
-   tables (precomputing both straight and top-5 kickers) hit the same scalar
-   branch-mispredict wall and still trail `0 B` NEON by ~3x, because ARM64 NEON has
-   no SIMD gather instruction: breaking an 8-wide vector into eight scalar table
-   reads costs more than computing straights in four vector instructions.
+**The single-core sweet spot is right at the L1 edge (130 KB).** To beat `0 B` NEON
+on one core, a table has to replace the whole non-flush evaluation with one or two
+reads and still fit in L1D (128 KB). There are 49,205 distinct 7-card rank multisets
+(indexed by additive rank keys, like OMPEval), but they only produce 3,537 distinct
+non-flush hand scores, so on average about 14 different multisets share the exact
+same answer. Packing the rows of the offset table while allowing two multisets to
+land on the same slot whenever their scores match, and pre-subtracting the row base
+into 16-bit offsets (`tab16[uint16_t(off16[r >> 12] + uint16_t(r))]`), fits all
+49,205 non-flush hands into 114 KB (16 KB offsets + 98 KB values). Add a 16 KB
+flush table (touched on 3.06% of hands) and the whole thing is 130 KB, verified
+exact across all 133,784,560 hands. Batched four at a time with deferred flushes
+(in `compare/shootout.cpp`), it hits **2141 Mhand/s** (0.47 ns/hand), beating even a
+4 MB single-load L2 hash (1677 Mhand/s) because two L1 hits beat one L2 hit.
 
-3. **The single-core Pareto optimum sits right at the L1 boundary (`130 KB`) via
-   Equivalence-Class Row-Displacement Packing.** To beat `0 B` NEON on one core, a
-   table must replace the *entire* non-flush evaluation with 1–2 reads while keeping
-   its hot working set inside L1D (`128 KB`). There are `49,205` distinct 7-card
-   rank multisets (indexed by additive rank keys, as in OMPEval), yet they collapse
-   into only **3,537 distinct non-flush hand strengths** (~13.9x equivalence
-   sharing). Using row-displacement packing that **allows two distinct multisets to
-   overlap the exact same slot whenever they share the same hand strength** — and
-   pre-subtracting the row base into 16-bit offsets so lookup is simply
-   `tab16[uint16_t(off16[r >> 12] + uint16_t(r))]` — packs all `49,205` non-flush
-   hands into **`114 KB`** (`16 KB` offsets + `98 KB` table), plus `16 KB` for
-   `LUT_FLUSH[8192]` (touched on only 3.06% of hands) = **`130 KB` total** (verified
-   exact across all `133,784,560` hands). Batched 4-way with branchless deferred
-   flushes (`compare/shootout.cpp`), it hits **2141 Mhand/s** (`0.47 ns/hand`),
-   beating even a `4 MB` 1-load L2 hash (`1677 Mhand/s`) because two L1 hits beat
-   one L2 hit.
-
-4. **Multi-core streaming flips the winner back to `0 B`.** That `130 KB` LUT wins
-   on one warm core, which is why we also benchmarked a realistic streaming workload
-   (`16M` hands = `128 MB`, 8 passes, dynamic atomic-cursor chunks) from `1` to `14`
-   threads (`compare/run.sh`):
+**Across multiple cores, zero tables wins back the lead.** That 130 KB table wins on
+one warm core, so we also ran a streaming benchmark (16M hands, 128 MB, 8 passes,
+dynamic chunks) from 1 to 14 threads in `compare/run.sh`:
 
 | threads | `palmistry` (0 B) | OMPEval (~200 KB) | Eq-Class LUT (130 KB) | `0 B` vs OMPEval | `0 B` vs 130 KB |
 |---:|---:|---:|---:|---:|---:|
@@ -553,45 +537,39 @@ Four algorithmic lessons fall directly out of this curve:
 | 12 | **14753** | 12685 | 13731 | **1.16x** | **1.07x** |
 | 14 | **15170** | 12913 | 13761 | **1.17x** | **1.10x** |
 
-Mhand/s. On a realistic multi-core stream, **`palmistry (0 B)` overtakes OMPEval
-around 5 threads and overtakes even the custom 130 KB L1 LUT around 9 threads**,
-reaching **15.17 billion hands/s** at 14 threads (`10.0x` scaling vs `8.4x` for
-OMPEval and `8.2x` for the 130 KB LUT). Three structural factors drive the
-crossover:
+Mhand/s. On a real streaming workload, `palmistry` passes OMPEval around five
+threads and passes the 130 KB L1 table around nine threads, topping out at **15.17
+billion hands a second** on 14 threads (10.0x scaling vs 8.4x for OMPEval and 8.2x
+for the 130 KB table).
 
-- **Zero cache pollution:** LUT evaluators share L1/L2 capacity and load ports between
-  random table reads and the streaming hand buffer; `0 B` NEON dedicates 100% of
-  cache and load bandwidth to the input stream.
-- **Half the input bandwidth:** a `palmistry` `Hand` is **8 bytes** (`uint64_t`),
-  whereas additive-key LUT hands (both OMPEval and our Eq-Class LUT) require
-  **16 bytes/hand** (additive rank key + suit bitmasks), doubling streaming memory
-  traffic across all cores.
-- **Heterogeneous L1D sizes:** the four efficiency cores carry `64 KB` L1D each, so
-  both `130 KB` and `~200 KB` tables spill into shared L2 on those cores, while
-  `0 B` NEON stays purely in vector registers on every core.
+The reason is straightforward. When 14 cores are streaming 128 MB of hands through
+memory, a table-based evaluator splits its caches and load ports between the hand
+stream and random table lookups, whereas `0 B` NEON uses the whole cache for the
+input stream. On top of that, a `palmistry` `Hand` is 8 bytes while additive-key
+table layouts (both OMPEval and the 130 KB table) need 16 bytes per hand for the
+rank key and suit masks, doubling input memory traffic. And the four efficiency
+cores only have 64 KB of L1D each, so both the 130 KB and ~200 KB tables spill into
+shared L2 there while register-only NEON does not care.
 
-This is why `evaluator.hpp` remains strictly zero-table, while the `130 KB` Eq-Class
-LUT lives in `compare/shootout.cpp` as a reproducible benchmark reference.
+That is why `evaluator.hpp` stays strictly table-free, and the 130 KB table stays
+in `compare/shootout.cpp` as a reference point.
 
-### Side note: Could a specialized ML model be faster?
+### What about a small neural network?
 
-For **exact 7-card showdown evaluation**, deterministic bit-math will always win:
+People sometimes ask whether a tiny specialized ML model could beat hand-written
+code here. For exact 7-card evaluation, no. `palmistry` takes about 0.63 ns per hand
+(under three CPU cycles, roughly a dozen NEON bitwise ops amortized). Even a tiny
+quantized MLP (say 52 -> 64 -> 32 -> 1) needs over 5,000 multiply-adds, and exact
+poker hand strength jumps discontinuously across 4,824 classes where changing a
+single card turns high card into a straight flush. Getting zero mistakes across all
+133,784,560 hands with a neural network takes far more weights and compute than a
+130 KB exact table, let alone zero bytes of bit tricks.
 
-- **Cost floor:** `palmistry` evaluates a hand in ~0.63 ns (~2.8 CPU cycles, ~12–15
-  amortized NEON bitwise ops/hand). Even a tiny quantized MLP (`52 → 64 → 32 → 1`)
-  requires ~5,400 multiply-accumulates — orders of magnitude more arithmetic and
-  weight traffic, even on matrix accelerators (AMX / GPU Tensor Cores), once batch
-  dispatch and data movement are counted.
-- **Discontinuity:** exact poker hand strength has `4,824` equivalence classes with
-  razor-sharp boundaries (flipping a single bit turns High Card into a Straight
-  Flush). Smooth function approximators struggle to guarantee 0/133,784,560 errors
-  without becoming far larger than a 130 KB exact table.
-- **Where ML *does* help:** (1) *offline* algorithm discovery — e.g., searching for
-  even shorter branchless SIMD instruction schedules or tighter additive hash keys
-  (in the spirit of AlphaDev) — and (2) **pre-river equity approximation** (flop or
-  turn win probability against ranges), where exact evaluation requires `C(45,2)` to
-  `C(48,4)` rollouts and a smooth expected-value surface is well suited to a neural
-  network.
+Where ML actually makes sense is one level up or offline: searching for shorter
+branchless instruction sequences or tighter hash keys at compile time (like
+AlphaDev), or approximating *pre-river* equity on the flop and turn, where exact
+evaluation means rolling out `C(45, 2)` to `C(48, 4)` runouts and the expected win
+rate is a smooth function that a small network can approximate in one pass.
 
 ## Correctness
 

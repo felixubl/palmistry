@@ -112,18 +112,17 @@ and there the same work serves eight hands. Do not "fix" the batch kernel by
 making it branchy per lane, and do not port its select chain back to the scalar
 path.
 
-**Two-pass deferred-rare beats per-batch guards.** Guarding flushes per 8-hand
+**Two-pass deferred rare hands beat per-batch guards.** Guarding flushes per 8-hand
 batch (`if (widest >= 5)`) still mispredicts 22% of random batches, while full
 house (2.60%) and quads (0.17%) execute ~19 NEON ops on every batch for 2.76% of
-hands. Instead, Pass 1 stays 100% branchless over 1024-hand L1 chunks (handling
-High Card, Pair, Two Pair, Trips and Straight) and records rare batch masks
-branchlessly (`n += (mask != 0)`) into two separate queues: Flush/SF (3.06%) and
-Full House/Quads (2.76%). Keeping the two queues separate is load-bearing — a
-single combined queue hits a 53/47 branch mispredict in Pass 2 (~250 Mhand/s
-slower). Compacting each queue into 8-wide NEON Pass 2 (`evaluate8_known_flush`,
-`evaluate8_known_fhq`) brings Pass 2 overhead down to ~0.06 ns/hand. Deferring
-straights too (4.62%) measured slower (~5% loss) because straight detection
-already pays most of the cost in Pass 1.
+hands. Instead, Pass 1 stays branchless over 1024-hand L1 chunks (handling high
+card, pair, two pair, trips and straight) and appends rare batch masks without
+branching (`n += (mask != 0)`) into two separate queues: flush/SF (3.06%) and full
+house/quads (2.76%). Keep the two queues separate: merging them into one queue
+introduces a 53/47 branch mispredict in Pass 2 (~250 Mhand/s slower). Compacting
+each queue into 8-wide NEON Pass 2 (`evaluate8_known_flush`, `evaluate8_known_fhq`)
+keeps Pass 2 overhead around 0.06 ns/hand. Deferring straights too (4.62%) measured
+about 5% slower because straight detection already pays most of its cost in Pass 1.
 
 **The scalar path is mispredict-bound, not issue-bound, so do not trade a branch
 for instructions.** This is the most useful thing to know before optimising it
