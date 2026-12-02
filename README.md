@@ -1,4 +1,4 @@
-# palmistry3
+# palmistry
 
 Disclaimer: After writing my own little hand evaluator I wanted to test what Claude can design. And well, it just took a few prompts and some slight corrections and one little thing I actually proposed (I was quite proud of that) and it wrote probably the fastest 7 Hand Poker Evaluator that does not use any look-up-tables there is...
 
@@ -10,11 +10,14 @@ This one has no table at all. Its entire data footprint is zero bytes. A hand
 lives in a single 64-bit integer, and both its category and its kickers are
 extracted by bit manipulation on that one word.
 
-It evaluates about **380–410 million hands per second** one hand at a time on one core
-of an Apple M4 Pro, about **1550 million per second** when hands arrive in bulk,
-through a two-pass eight-wide NEON path that produces bit-identical scores, and about
-**14.3 billion per second** across all fourteen cores. As far as I can measure that
-makes it the fastest table-free 7-card evaluator available.
+It evaluates about **380–420 million hands per second** one hand at a time on one core
+of an Apple M4 Pro, about **1550–1590 million per second** when hands arrive in bulk,
+through a two-pass eight-wide NEON path that produces bit-identical scores (matching
+[OMPEval](https://github.com/zekyll/OMPEval)'s ~200 KB table on a single core), and
+**14.3–15.2 billion hands per second** across all fourteen cores — overtaking both
+OMPEval (+17%) and a custom L1-resident 130 KB table (+10%) under multicore
+streaming. As far as I can measure that makes it the fastest table-free 7-card
+evaluator available.
 
 The techniques it uses are mostly not mine. See [Prior art](#prior-art) at the
 bottom, which is the most important section in this file.
@@ -411,69 +414,184 @@ handles any remainder under eight.
 
 ## Performance, honestly
 
-All four evaluators below were cloned, rebuilt and run in **one process, on the same
+![Zero-LUT vs. Lookup Tables: The 0 B to 268 MB Pareto Frontier and Multicore Crossover](assets/pareto_crossover.svg)
+
+All five evaluators below were cloned, rebuilt and run in **one process, on the same
 hands, alternating**, best of 5. Every evaluator gets its own preferred prebuilt
 representation, built before the clock starts, in its own contiguous array. 128k
 hands, so nothing is measuring memory bandwidth. Built with `-flto`, because ACE and
 phevaluator live in separate translation units and would otherwise pay a real call
-per hand while the two header-inline evaluators did not.
+per hand while the header-inline evaluators do not.
 
-Reproduce with `compare/run.sh`, which clones all three, builds them and runs the
-harness. It is not a `make` target because it needs the network.
+Reproduce everything in this section — all four external rivals, the LUT-size
+spectrum, and the 1→14-core streaming crossover — with `compare/run.sh`, which clones
+the four repositories, builds them and runs the harness. It is not a `make` target
+because it needs the network.
 
 | evaluator | Mhand/s | ns/hand | table |
-|---|---|---|---|
-| [OMPEval](https://github.com/zekyll/OMPEval) | 1560 | 0.64 | ~190 KB |
-| **palmistry3, `evaluate_batch`** | **1018** | 0.98 | 0 B |
-| **palmistry3, `evaluate`** | **420** | 2.38 | 0 B |
-| [ACE_eval](https://github.com/ashelly/ACE_eval) | 207 | 4.84 | 0 B |
-| [phevaluator](https://github.com/HenryRLee/PokerHandEvaluator) | 91 | 11.0 | ~150 KB |
+|---|---:|---:|---:|
+| [OMPEval](https://github.com/zekyll/OMPEval) | 1606 | 0.62 | ~200 KB |
+| **palmistry, `evaluate_batch`** | **1587** | **0.63** | **0 B** |
+| [SKPokerEval](https://github.com/kennethshackleton/SKPokerEval) | 615 | 1.63 | 172 KB |
+| **palmistry, `evaluate`** | **421** | **2.38** | **0 B** |
+| [ACE_eval](https://github.com/ashelly/ACE_eval) | 209 | 4.78 | 0 B |
+| [phevaluator](https://github.com/HenryRLee/PokerHandEvaluator) | 97 | 10.28 | ~150 KB |
 
 Agreement was checked, not assumed: zero category disagreements against ACE over
-131,072 hands, and zero *ordering* disagreements against all three over 4M random
-hand pairs. Ordering rather than equality is the right test, since all four encode
-their scores differently and only the induced order has to match. A fast wrong
-answer is not a result.
+131,072 hands, and zero *ordering* disagreements against all rivals (and against our
+custom 130 KB LUT below) over 4M random hand pairs. Ordering rather than equality is
+the right test, since every evaluator encodes its scores differently and only the
+induced order has to match. A fast wrong answer is not a result.
 
 Each rival gets its own best entry point. ACE ships six variants and its README
 names `ace_eval_decompress.c` as the fastest; that is also the table-free one, and
-it measured 3.4x its siblings here (207 against 56 and 60), so the choice is not
-close. phevaluator exposes one 7-card function.
+it measured 3.4x its siblings here, so the choice is not close. SKPokerEval uses
+`SevenEval::GetRank`, and phevaluator exposes one 7-card function.
 
-Three things worth taking from that table.
+Four things worth taking from that table.
 
 **Against the other table-free evaluator, this one is 2.0x faster one hand at a
-time and 4.9x faster in bulk.** That was 1.30x before the current round of work.
-ACE's own published figure is 72 Mhps, but that was measured on a 2012 mobile i5,
-so it needed re-running to mean anything.
+time and 7.6x faster in bulk.** ACE's own published figure is 72 Mhps, measured on
+a 2012 mobile i5, so it needed re-running on the same hardware to mean anything.
 
-**Against a good small table, this one still loses, but by 1.5x rather than 5.8x.**
-That is the honest headline. OMPEval's tables are only about 190KB, which sits
-comfortably in L2, so its lookups are nearly free, and no amount of bit twiddling
-competes with two cached loads. What changed is the size of the gap: 5.8x is a
-different category of thing from 1.5x. If you want the fastest possible evaluator
-and do not care about carrying a table, still use OMPEval.
+**Against the fastest existing table-based evaluator, `evaluate_batch` is now
+virtually tied on one core (1587 vs 1606 Mhand/s, 98.8% of OMPEval's speed) with
+zero bytes of tables.** The earlier single-pass NEON batch path trailed OMPEval by
+1.5x (1018 vs 1560). Moving to the two-pass branchless deferred-rare kernel closed
+that gap almost to zero on one core — and as the multicore crossover below shows,
+reverses it completely past five threads.
 
-Two caveats in both directions. The batch path needs hands in blocks of eight, so a
-caller with one hand in hand faces 3.7x rather than 1.5x. But OMPEval has no batch
-API at all, and nothing here suggests its shape would gain one as cheaply: two
-dependent table lookups per hand do not vectorise the way arithmetic does.
+One honest caveat: `evaluate_batch` needs hands in blocks of eight, so a caller
+evaluating strictly one hand at a time faces 3.8x against OMPEval (421 vs 1606).
+Conversely, OMPEval has no batch API and its dependent table lookups do not
+vectorise the way pure bitwise arithmetic does.
 
-**A table-based evaluator is not automatically the faster one.** phevaluator carries
-a table and is 4.6x *slower* than the table-free path here, and 11x slower than the
-batch path. Its 7-card entry point takes seven separate card ids and hashes them, so
-it pays per card where the others pay per hand. Carrying a table only helps if the
-table is doing the work.
+**A table-based evaluator is not automatically the faster one.** Both SKPokerEval
+(172 KB) and phevaluator (~150 KB) carry substantial tables and are **2.6x** and
+**16.4x slower** than `palmistry`'s table-free batch path (even scalar `palmistry`
+beats phevaluator by 4.3x). Both take seven separate card indices and hash/sum them
+per call, paying per card where bitboard and additive-hand representations pay per
+hand.
 
-The case for zero tables is narrower than the top row and worth stating precisely.
-The famous [TwoPlusTwo evaluator](https://github.com/tangentforks/TwoPlusTwoHandEvaluator)
-uses a 123MB table, and on OMPEval's published cross-project benchmark it runs at
-1588 Mhand/s on lexicographic enumeration and **19 Mhand/s on random hands**, an
-84x collapse, because a 123MB table cannot stay in cache under random access. This
-evaluator has no working set to miss, so its random-hands figure is its only figure.
-That is the niche: workloads with no locality, and environments where a table is
-inconvenient. The narrowed gap to OMPEval makes that niche a better bargain than it
-was, not a different one.
+## The LUT-size Pareto frontier (0 B to 268 MB)
+
+A natural follow-up question: if `0 B` of tables reaches `1587 Mhand/s`, what is the
+actual trade-off curve between **table size** and **speed** all the way from `0 B` to
+a complete dictionary of all `C(52, 7) = 133,784,560` seven-card hands (`268 MB` at
+two bytes per hand)?
+
+Intuition says a full dictionary should be the speed upper bound. On modern CPUs
+with hierarchical caches, the opposite happens: throughput **peaks inside L1 cache**
+and then collapses across two hardware cliffs (L1 → L2 and L2 → DRAM).
+
+All entries below were measured in the same `compare/run.sh` sitting on random hands
+(128k warm hands for cache-resident evaluators; 1M distinct random hands for the
+130 MB and 268 MB DRAM-cliff models so they genuinely miss L2):
+
+| design | table size | cache tier | Mhand/s (1 core) | ns/hand | vs `palmistry` 0 B |
+|---|---:|---|---:|---:|---:|
+| `palmistry, evaluate` (scalar) | 0 B | registers | 421 | 2.38 | 0.27x |
+| **`palmistry, evaluate_batch` (NEON)** | **0 B** | **registers** | **1587** | **0.63** | **1.00x** |
+| `palmistry` + `STRAIGHT[8192]` (scalar) | 8 KB | L1D | 552 | 1.81 | 0.35x |
+| **Eq-Class Row-Displaced LUT (scalar)** | **130 KB** | **L1D (114 KB hot)** | **1572** | **0.64** | **0.99x** |
+| **Eq-Class Row-Displaced LUT (batch4 SoA)** | **130 KB** | **L1D (114 KB hot)** | **2141** | **0.47** | **1.35x** |
+| OMPEval | ~200 KB | L1D/L2 | 1606 | 0.62 | 1.01x |
+| 1-load direct multiplicative hash (ceiling) | 4 MB | L2 | 1677 | 0.60 | 1.06x |
+| TwoPlusTwo-style 7-step state machine | 130 MB | DRAM | 27.1 | 36.92 | **0.017x (59x slower)** |
+| Flat `C(52,7)` dictionary (1-load ceiling) | 268 MB | DRAM | 290.4 | 3.44 | **0.18x (5.5x slower)** |
+
+Four algorithmic lessons fall directly out of this curve:
+
+1. **A full dictionary is much slower than zero-LUT bit-math.** Even an *idealized*
+   `268 MB` flat table (`dict[idx]` with a single load and assuming the combinadic
+   index `0..133,784,559` is already free) runs at only `290 Mhand/s` (`3.44 ns/hand`
+   with 4-way memory-level parallelism) — **5.5x slower** than `0 B` NEON. The
+   famous [TwoPlusTwo evaluator](https://github.com/tangentforks/TwoPlusTwoHandEvaluator)
+   (`130 MB`, 7 dependent state-machine loads per hand) suffers the classic
+   random-access DRAM collapse: `27.1 Mhand/s` here (`19 Mhand/s` on OMPEval's
+   published cross-project benchmark) — **59x slower** than `0 B` NEON, despite
+   looking fast on lexicographic enumeration where consecutive hands hit the same
+   cache lines.
+
+2. **Tiny tables (`8 KB–32 KB`) help scalar code but cannot beat `0 B` NEON.**
+   Replacing `straight_bit()` with an `8 KB` `STRAIGHT[8192]` array speeds up scalar
+   `palmistry` by **+31%** (`421 → 552 Mhand/s`). Larger `16 KB–32 KB` bitmask
+   tables (precomputing both straight and top-5 kickers) hit the same scalar
+   branch-mispredict wall and still trail `0 B` NEON by ~3x, because ARM64 NEON has
+   no SIMD gather instruction: breaking an 8-wide vector into eight scalar table
+   reads costs more than computing straights in four vector instructions.
+
+3. **The single-core Pareto optimum sits right at the L1 boundary (`130 KB`) via
+   Equivalence-Class Row-Displacement Packing.** To beat `0 B` NEON on one core, a
+   table must replace the *entire* non-flush evaluation with 1–2 reads while keeping
+   its hot working set inside L1D (`128 KB`). There are `49,205` distinct 7-card
+   rank multisets (indexed by additive rank keys, as in OMPEval), yet they collapse
+   into only **3,537 distinct non-flush hand strengths** (~13.9x equivalence
+   sharing). Using row-displacement packing that **allows two distinct multisets to
+   overlap the exact same slot whenever they share the same hand strength** — and
+   pre-subtracting the row base into 16-bit offsets so lookup is simply
+   `tab16[uint16_t(off16[r >> 12] + uint16_t(r))]` — packs all `49,205` non-flush
+   hands into **`114 KB`** (`16 KB` offsets + `98 KB` table), plus `16 KB` for
+   `LUT_FLUSH[8192]` (touched on only 3.06% of hands) = **`130 KB` total** (verified
+   exact across all `133,784,560` hands). Batched 4-way with branchless deferred
+   flushes (`compare/shootout.cpp`), it hits **2141 Mhand/s** (`0.47 ns/hand`),
+   beating even a `4 MB` 1-load L2 hash (`1677 Mhand/s`) because two L1 hits beat
+   one L2 hit.
+
+4. **Multi-core streaming flips the winner back to `0 B`.** That `130 KB` LUT wins
+   on one warm core, which is why we also benchmarked a realistic streaming workload
+   (`16M` hands = `128 MB`, 8 passes, dynamic atomic-cursor chunks) from `1` to `14`
+   threads (`compare/run.sh`):
+
+| threads | `palmistry` (0 B) | OMPEval (~200 KB) | Eq-Class LUT (130 KB) | `0 B` vs OMPEval | `0 B` vs 130 KB |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 1515 | 1545 | 1679 | 0.98x | 0.90x |
+| 2 | 2920 | 2984 | 3227 | 0.98x | 0.90x |
+| 4 | 5733 | 5779 | 6238 | 0.99x | 0.92x |
+| 8 | **11149** | 10607 | 11355 | **1.05x** | 0.98x |
+| 10 | **13699** | 12117 | 13260 | **1.13x** | **1.03x** |
+| 12 | **14753** | 12685 | 13731 | **1.16x** | **1.07x** |
+| 14 | **15170** | 12913 | 13761 | **1.17x** | **1.10x** |
+
+Mhand/s. On a realistic multi-core stream, **`palmistry (0 B)` overtakes OMPEval
+around 5 threads and overtakes even the custom 130 KB L1 LUT around 9 threads**,
+reaching **15.17 billion hands/s** at 14 threads (`10.0x` scaling vs `8.4x` for
+OMPEval and `8.2x` for the 130 KB LUT). Three structural factors drive the
+crossover:
+
+- **Zero cache pollution:** LUT evaluators share L1/L2 capacity and load ports between
+  random table reads and the streaming hand buffer; `0 B` NEON dedicates 100% of
+  cache and load bandwidth to the input stream.
+- **Half the input bandwidth:** a `palmistry` `Hand` is **8 bytes** (`uint64_t`),
+  whereas additive-key LUT hands (both OMPEval and our Eq-Class LUT) require
+  **16 bytes/hand** (additive rank key + suit bitmasks), doubling streaming memory
+  traffic across all cores.
+- **Heterogeneous L1D sizes:** the four efficiency cores carry `64 KB` L1D each, so
+  both `130 KB` and `~200 KB` tables spill into shared L2 on those cores, while
+  `0 B` NEON stays purely in vector registers on every core.
+
+This is why `evaluator.hpp` remains strictly zero-table, while the `130 KB` Eq-Class
+LUT lives in `compare/shootout.cpp` as a reproducible benchmark reference.
+
+### Side note: Could a specialized ML model be faster?
+
+For **exact 7-card showdown evaluation**, deterministic bit-math will always win:
+
+- **Cost floor:** `palmistry` evaluates a hand in ~0.63 ns (~2.8 CPU cycles, ~12–15
+  amortized NEON bitwise ops/hand). Even a tiny quantized MLP (`52 → 64 → 32 → 1`)
+  requires ~5,400 multiply-accumulates — orders of magnitude more arithmetic and
+  weight traffic, even on matrix accelerators (AMX / GPU Tensor Cores), once batch
+  dispatch and data movement are counted.
+- **Discontinuity:** exact poker hand strength has `4,824` equivalence classes with
+  razor-sharp boundaries (flipping a single bit turns High Card into a Straight
+  Flush). Smooth function approximators struggle to guarantee 0/133,784,560 errors
+  without becoming far larger than a 130 KB exact table.
+- **Where ML *does* help:** (1) *offline* algorithm discovery — e.g., searching for
+  even shorter branchless SIMD instruction schedules or tighter additive hash keys
+  (in the spirit of AlphaDev) — and (2) **pre-river equity approximation** (flop or
+  turn win probability against ranges), where exact evaluation requires `C(45,2)` to
+  `C(48,4)` rollouts and a smooth expected-value surface is well suited to a neural
+  network.
 
 ## Correctness
 

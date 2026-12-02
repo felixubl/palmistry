@@ -1,4 +1,4 @@
-# palmistry3
+# palmistry
 
 ## Commands
 
@@ -7,7 +7,7 @@ make            # eval, test and bench into build/
 make test       # exhaustive correctness, takes a few seconds
 make bench      # throughput, both workloads, both entry points
 make bench-threads   # thread scaling, both schedulers
-compare/run.sh  # clones ACE_eval, OMPEval, phevaluator and measures against them
+compare/run.sh  # clones ACE_eval, OMPEval, phevaluator, SKPokerEval + LUT Pareto & multicore crossover
 ```
 
 ## One evaluator, two widths
@@ -32,8 +32,9 @@ the "batch vs scalar" line goes non-zero before anything else does.
 
 Beyond those two, do not add a third implementation, do not keep an old one for
 comparison, and do not add a portability fallback path unless asked. If a change
-is faster, it replaces what is there. Benchmark variants belong in a scratch
-directory, not in the tree.
+is faster, it replaces what is there. Experimental LUT reference evaluators (like
+the 130 KB Equivalence-Class LUT used to map the 0 B -> 268 MB Pareto frontier)
+belong strictly in `compare/shootout.cpp`, never in `evaluator.hpp`.
 
 ## Constraints that are not obvious from the code
 
