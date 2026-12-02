@@ -12,8 +12,10 @@ extracted by bit manipulation on that one word.
 
 It evaluates about **380–420 million hands per second** one hand at a time on one core
 of an Apple M4 Pro, about **1550–1590 million per second** when hands arrive in bulk
-through a two-pass eight-wide NEON path that produces bit-identical scores, and
-**14.3–15.2 billion hands per second** across all fourteen cores. On one core that
+through a two-pass eight-wide NEON path that produces bit-identical scores,
+**14.3–15.2 billion hands per second** across all fourteen CPU cores, and up to
+**51 billion hands per second** on the same chip's Metal GPU (enumerating all
+133,784,560 seven-card hands in **2.89 ms**). On one core the CPU batch path
 virtually ties [OMPEval](https://github.com/zekyll/OMPEval)'s ~200 KB table; across
 all cores it pulls ahead of both OMPEval and a custom 130 KB L1 table. As far as I
 can measure that makes it the fastest table-free 7-card evaluator available.
@@ -97,6 +99,7 @@ make test       # exhaustive correctness, a few seconds
 make bench      # both workloads, both entry points
 make bench-threads   # thread scaling, both entry points, both schedulers
 make compact    # exhaustive check and benchmark for compact/compact.hpp
+make gpu        # Apple Metal GPU verifier and benchmark (macOS)
 ```
 
 Pass seven cards as rank then suit, suits being `cdhs`:
@@ -622,6 +625,51 @@ Three small tricks make these shrink without losing much speed:
   into `ld4.8h` + `cnt.16b` + `bif.16b` + `st2.8h` with zero intrinsics. At 28
   lines and 927 Mhand/s (969 peak), it is faster than `SKPokerEval` (615 Mhand/s,
   172 KB table) and works on x86 as well as arm64.
+
+## On the GPU (Apple Metal)
+
+Lookup tables do poorly on GPUs because random reads thrash small per-core caches
+and stall warps. A zero-table, branchless bitmask evaluator has the opposite
+profile: every thread runs in 16-bit registers with no shared lookup memory and no
+branch divergence. The 64-bit `Hand` layout also maps straight onto a Metal
+`ushort4` (`s.x`, `s.y`, `s.z`, `s.w` are the four suits), so loading a hand into
+four suit registers needs no shifts or masks.
+
+[`gpu/metal_bench.mm`](gpu/metal_bench.mm) (`make gpu`) runs the bit-identical
+algorithm on Apple Silicon over zero-copy unified memory and measures four
+workloads, from memory-bound streaming up to pure in-register compute:
+
+![CPU to Apple Metal GPU throughput scaling](assets/gpu_scaling.svg)
+
+Measured on Apple M4 Pro (`make gpu`, medians over 9–11 runs; every kernel
+verified against the CPU evaluator with zero mismatches):
+
+| workload | median Ghand/s | best Ghand/s | time | notes |
+|---|---:|---:|---:|---|
+| Stream 16M hands (128 MB in + 64 MB out) | 18.86 | 19.30 | 0.89 ms | 226 GB/s (DRAM-bound) |
+| Stream 16M hands -> histogram (128 MB read) | 27.09 | 28.19 | 0.62 ms | 217 GB/s (DRAM-bound) |
+| Exhaustive `C(52, 7)` (133,784,560 hands) | **46.31** | **46.46** | **2.89 ms** | exact 9-category histogram |
+| Exact flop equity rollouts (262k x 990 x 2) | **50.98** | **51.03** | **10.18 ms** | **25.7M matchups/s** |
+
+The split between the first two rows and the last two is the main takeaway:
+
+- **Streaming prebuilt hands hits unified memory bandwidth.** At 12 bytes per hand
+  (8 bytes in, 4 bytes out), the GPU saturates ~226 GB/s of the M4 Pro's memory
+  bus at 18.9 Ghand/s, only about 1.25x faster than all 14 CPU cores (15.2 Ghand/s).
+  Dropping the 4-byte score writeback and reducing straight into a histogram lifts
+  that to 27.1 Ghand/s, still memory-bound at 217 GB/s.
+- **Generating or combining hands in registers removes the memory wall.** When the
+  GPU enumerates `C(52, 7)` or rolls out all 990 turn+river combinations of a flop
+  matchup, per-hand DRAM traffic drops to zero and throughput jumps to **46–51
+  billion hands a second**. Three details mattered for getting there: grouping the
+  5-card `C(52, 7)` prefixes by their fifth card so all 32 threads in a simdgroup
+  share identical loop bounds; packing the nine histogram counts into three 32-bit
+  `uint`s (3 x 10 bits) instead of a spilled local array or emulated 64-bit shifts;
+  and pruning impossible flushes (`max_suit <= 2`) and full houses/quads (five
+  distinct ranks) uniformly from the 5-card base before entering the inner loop.
+  For flop rollouts, one 32-thread simdgroup cooperates on each matchup using 360 B
+  of threadgroup SRAM for the 45 live cards, evaluating 25.7 million complete
+  990-runout matchups per second.
 
 ## Correctness
 
