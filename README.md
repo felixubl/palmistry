@@ -293,7 +293,7 @@ table-free. [`compact/compact.hpp`](compact/compact.hpp) collects five minimal
 variants (`make compact` checks all five bit-for-bit across all 133,784,560
 hands and benchmarks them together against `evaluator.hpp`).
 
-![Code size vs throughput for compact zero-table evaluators](assets/compact_frontier.svg)
+![Code size vs throughput for compact zero-table evaluators](assets/compact_evaluators.svg)
 
 Measured on Apple M4 Pro (`make compact`, 128k random hands x 128 passes,
 medians of 11 alternating rounds):
@@ -388,7 +388,7 @@ real, exact evaluator for **every memory tier** (0 B registers, 8 KB, 130 KB L1D
 widely used external evaluators (`OMPEval`, `SKPokerEval`, `ACE_eval`,
 `phevaluator`) plus a TwoPlusTwo-style 130 MB 7-step chase model.
 
-![Throughput vs lookup table size and multi-core streaming crossover](assets/pareto_crossover.svg)
+![Throughput vs lookup table size and multi-core streaming crossover](assets/memory_tiers.svg)
 
 Reproduce everything in this section with `compare/run.sh`, which clones the
 four external repositories, builds everything with `-O3 -mcpu=native -flto` so
@@ -523,7 +523,7 @@ into four suit registers takes no shifts or masks.
 algorithm on Apple Silicon over zero-copy unified memory and measures four
 workloads, from memory-bound streaming up to pure in-register compute:
 
-![CPU to Apple Metal GPU throughput scaling](assets/gpu_scaling.svg)
+![CPU to Apple Metal GPU throughput scaling](assets/cpu_to_gpu.svg)
 
 Measured on Apple M4 Pro (`make gpu`, medians over 9–11 runs; every kernel
 verified against the CPU evaluator with zero mismatches):
