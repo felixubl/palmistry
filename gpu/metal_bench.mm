@@ -6,11 +6,11 @@
 //   Workload A: Stream 16M hands (128 MB in -> 64 MB out), bit-identical to CPU
 //   Workload B: Stream 16M hands -> 9-category histogram (128 MB read-only)
 //   Workload C: Exhaustive C(52,7) = 133,784,560 enumeration in GPU registers
-//               (e-grouped 5-card prefixes, 5-card flush/FHQ pruning, 3x10-bit
-//               native 32-bit packed counters)
+//               (e-grouped 5-card prefixes, uniform incremental 6->7 updates,
+//               5-card flush/FHQ pruning, 3x10-bit native 32-bit counters)
 //   Workload D: Exact flop equity rollout (262,144 matchups x 990 runouts x 2
 //               hands = 519M evaluations), 1 simdgroup (32 threads) per matchup
-//               with threadgroup SRAM live-card cache and uniform 5-card pruning.
+//               using incremental 5->7 updates (zero popcount in the inner loop).
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -30,19 +30,16 @@ static const char* kMetalSource = R"METAL(
 #include <metal_stdlib>
 using namespace metal;
 
-constant ushort4 DECK[52] = {
-    ushort4(1<<0,0,0,0),  ushort4(1<<1,0,0,0),  ushort4(1<<2,0,0,0),  ushort4(1<<3,0,0,0),
-    ushort4(1<<4,0,0,0),  ushort4(1<<5,0,0,0),  ushort4(1<<6,0,0,0),  ushort4(1<<7,0,0,0),
-    ushort4(1<<8,0,0,0),  ushort4(1<<9,0,0,0),  ushort4(1<<10,0,0,0), ushort4(1<<11,0,0,0), ushort4(1<<12,0,0,0),
-    ushort4(0,1<<0,0,0),  ushort4(0,1<<1,0,0),  ushort4(0,1<<2,0,0),  ushort4(0,1<<3,0,0),
-    ushort4(0,1<<4,0,0),  ushort4(0,1<<5,0,0),  ushort4(0,1<<6,0,0),  ushort4(0,1<<7,0,0),
-    ushort4(0,1<<8,0,0),  ushort4(0,1<<9,0,0),  ushort4(0,1<<10,0,0), ushort4(0,1<<11,0,0), ushort4(0,1<<12,0,0),
-    ushort4(0,0,1<<0,0),  ushort4(0,0,1<<1,0),  ushort4(0,0,1<<2,0),  ushort4(0,0,1<<3,0),
-    ushort4(0,0,1<<4,0),  ushort4(0,0,1<<5,0),  ushort4(0,0,1<<6,0),  ushort4(0,0,1<<7,0),
-    ushort4(0,0,1<<8,0),  ushort4(0,0,1<<9,0),  ushort4(0,0,1<<10,0), ushort4(0,0,1<<11,0), ushort4(0,0,1<<12,0),
-    ushort4(0,0,0,1<<0),  ushort4(0,0,0,1<<1),  ushort4(0,0,0,1<<2),  ushort4(0,0,0,1<<3),
-    ushort4(0,0,0,1<<4),  ushort4(0,0,0,1<<5),  ushort4(0,0,0,1<<6),  ushort4(0,0,0,1<<7),
-    ushort4(0,0,0,1<<8),  ushort4(0,0,0,1<<9),  ushort4(0,0,0,1<<10), ushort4(0,0,0,1<<11), ushort4(0,0,0,1<<12)
+// Packed 16-bit card: bits 13..14 = suit (0..3), bits 0..12 = rank bit (1 << rank)
+constant ushort DECK_P16[52] = {
+    (0<<13)|(1<<0), (0<<13)|(1<<1), (0<<13)|(1<<2), (0<<13)|(1<<3), (0<<13)|(1<<4), (0<<13)|(1<<5), (0<<13)|(1<<6),
+    (0<<13)|(1<<7), (0<<13)|(1<<8), (0<<13)|(1<<9), (0<<13)|(1<<10),(0<<13)|(1<<11),(0<<13)|(1<<12),
+    (1<<13)|(1<<0), (1<<13)|(1<<1), (1<<13)|(1<<2), (1<<13)|(1<<3), (1<<13)|(1<<4), (1<<13)|(1<<5), (1<<13)|(1<<6),
+    (1<<13)|(1<<7), (1<<13)|(1<<8), (1<<13)|(1<<9), (1<<13)|(1<<10),(1<<13)|(1<<11),(1<<13)|(1<<12),
+    (2<<13)|(1<<0), (2<<13)|(1<<1), (2<<13)|(1<<2), (2<<13)|(1<<3), (2<<13)|(1<<4), (2<<13)|(1<<5), (2<<13)|(1<<6),
+    (2<<13)|(1<<7), (2<<13)|(1<<8), (2<<13)|(1<<9), (2<<13)|(1<<10),(2<<13)|(1<<11),(2<<13)|(1<<12),
+    (3<<13)|(1<<0), (3<<13)|(1<<1), (3<<13)|(1<<2), (3<<13)|(1<<3), (3<<13)|(1<<4), (3<<13)|(1<<5), (3<<13)|(1<<6),
+    (3<<13)|(1<<7), (3<<13)|(1<<8), (3<<13)|(1<<9), (3<<13)|(1<<10),(3<<13)|(1<<11),(3<<13)|(1<<12)
 };
 
 inline ushort msb16(ushort x) {
@@ -57,29 +54,162 @@ inline ushort straight_bit(ushort mask) {
     return ushort(0x4000u >> uint(clz(tops)));
 }
 
-// 100% branchless, zero-LUT 7-card evaluator in 16-bit GPU registers.
+// Standalone 100% branchless, zero-LUT 7-card evaluator in 16-bit GPU registers.
+// Same algorithm as compact/compact.hpp's eval_autovec / eval_tiny_neon_batch.
 // Bit-identical to pokereval::Evaluator across all 133,784,560 hands.
-// CanFl / CanFhq compile away dead flush or FH/quads work when a 5-card base
-// mathematically rules them out (max_suit <= 2 or 5 distinct ranks).
-template <bool CanFl = true, bool CanFhq = true>
-inline uint eval_hand_t(ushort4 s) {
+inline uint eval_hand(ushort4 s) {
     ushort s0 = s.x, s1 = s.y, s2 = s.z, s3 = s.w;
     ushort pa = s0 & s1, pb = s0 | s1;
     ushort pc = s2 & s3, pd = s2 | s3;
     ushort u  = pa | pc, v  = pb & pd;
-    ushort r1 = pb | pd, r2 = u | v, r3 = u & v;
-    ushort r4 = CanFhq ? ushort(pa & pc) : ushort(0);
+    ushort r1 = pb | pd, r2 = u | v, r3 = u & v, r4 = pa & pc;
 
+    ushort4 cnt = popcount(s);
+    bool m0 = cnt.x >= 5, m1 = cnt.y >= 5, m2 = cnt.z >= 5, m3 = cnt.w >= 5;
+    bool is_fl = m0 | m1 | m2 | m3;
+    ushort fm = m0 ? s0 : (m1 ? s1 : (m2 ? s2 : s3));
+    ushort fc = m0 ? cnt.x : (m1 ? cnt.y : (m2 ? cnt.z : cnt.w));
+    ushort f1 = fm & ushort(fm - 1);
+    ushort ftop = (fc >= 7) ? ushort(f1 & ushort(f1 - 1)) : ((fc >= 6) ? f1 : fm);
+
+    ushort st = straight_bit(is_fl ? fm : r1);
+    ushort lo = r2 & ushort(r2 - 1);
+    ushort p3 = lo & ushort(lo - 1);
+    ushort pri = p3 ? lo : r2;
+    ushort k = r1 ^ pri;
+    k &= ushort(k - 1);
+    k &= ushort(k - ushort(p3 == 0));
+    ushort cat = ushort((r2 != 0) + (lo != 0) + 2 * (r3 != 0));
+
+    bool sf_fl = (st != 0) | is_fl;
+    cat = sf_fl ? ushort(is_fl ? (st ? 8 : 5) : 4) : cat;
+    pri = sf_fl ? (st ? st : ftop) : pri;
+    k   = sf_fl ? ushort(0) : k;
+
+    bool is_fhq = ((r3 != 0) & (lo != 0)) | (r4 != 0);
+    ushort t = r4 ? r4 : msb16(r3);
+    cat = is_fhq ? ushort(r4 ? 7 : 6) : cat;
+    pri = is_fhq ? t : pri;
+    k   = is_fhq ? msb16(ushort((r4 ? r1 : r2) ^ t)) : k;
+
+    return (uint(cat) << 26) | (uint(pri) << 13) | uint(k);
+}
+
+// Precomputed 5-card (or 6-card) base state for incremental evaluation.
+// In any 5-card hand, at most ONE suit can hold >= 3 cards (3 + 3 > 5), so
+// flush tracking reduces to checking a single suit id with zero popcount().
+struct State5 {
+    ushort r1, r2, r3, r4;
+    ushort fmask;
+    ushort fsuit; // 0..3 if max_suit >= 3, else 4
+    ushort fcnt;  // 3..6 (or 0 if fsuit == 4)
+    ushort flags; // bit 0: can_fl (fsuit < 4), bit 1: can_fhq (r2 != 0)
+};
+
+inline State5 make_state5(ushort4 s) {
+    State5 st;
+    ushort pa = s.x & s.y, pb = s.x | s.y;
+    ushort pc = s.z & s.w, pd = s.z | s.w;
+    ushort u = pa | pc, v = pb & pd;
+    st.r1 = pb | pd;
+    st.r2 = u | v;
+    st.r3 = u & v;
+    st.r4 = pa & pc;
+    ushort4 c = popcount(s);
+    if      (c.x >= 3) { st.fsuit = 0; st.fmask = s.x; st.fcnt = c.x; }
+    else if (c.y >= 3) { st.fsuit = 1; st.fmask = s.y; st.fcnt = c.y; }
+    else if (c.z >= 3) { st.fsuit = 2; st.fmask = s.z; st.fcnt = c.z; }
+    else if (c.w >= 3) { st.fsuit = 3; st.fmask = s.w; st.fcnt = c.w; }
+    else               { st.fsuit = 4; st.fmask = 0;   st.fcnt = 0;   }
+    st.flags = ushort(st.fsuit < 4) | (ushort(st.r2 != 0) << 1);
+    return st;
+}
+
+inline State5 add_one(State5 st, ushort card_p16) {
+    ushort suit = card_p16 >> 13;
+    ushort rb   = card_p16 & 0x1FFFu;
+    State5 o;
+    o.r4 = st.r4 | (st.r3 & rb);
+    o.r3 = st.r3 | (st.r2 & rb);
+    o.r2 = st.r2 | (st.r1 & rb);
+    o.r1 = st.r1 | rb;
+    bool hit = (suit == st.fsuit);
+    o.fsuit = st.fsuit;
+    o.fmask = st.fmask | (hit ? rb : ushort(0));
+    o.fcnt  = st.fcnt + ushort(hit);
+    o.flags = st.flags;
+    return o;
+}
+
+// Incremental 6 -> 7 evaluator (for C(52,7) inner river loop)
+template <bool CanFl, bool CanFhq>
+inline uint eval_add7_t(State5 s6, ushort card_p16) {
+    ushort rb = card_p16 & 0x1FFFu;
     bool is_fl = false;
     ushort fm = 0, ftop = 0;
     if (CanFl) {
-        ushort4 cnt = popcount(s);
-        bool m0 = cnt.x >= 5, m1 = cnt.y >= 5, m2 = cnt.z >= 5, m3 = cnt.w >= 5;
-        is_fl = m0 | m1 | m2 | m3;
-        fm = m0 ? s0 : (m1 ? s1 : (m2 ? s2 : s3));
-        ushort fc = m0 ? cnt.x : (m1 ? cnt.y : (m2 ? cnt.z : cnt.w));
+        bool hit = ((card_p16 >> 13) == s6.fsuit);
+        ushort fcnt7 = s6.fcnt + ushort(hit);
+        is_fl = (fcnt7 >= 5);
+        fm = s6.fmask | (hit ? rb : ushort(0));
         ushort f1 = fm & ushort(fm - 1);
-        ftop = (fc >= 7) ? ushort(f1 & ushort(f1 - 1)) : ((fc >= 6) ? f1 : fm);
+        ftop = (fcnt7 >= 7) ? ushort(f1 & ushort(f1 - 1)) : ((fcnt7 >= 6) ? f1 : fm);
+    }
+
+    ushort r4 = CanFhq ? ushort(s6.r4 | (s6.r3 & rb)) : ushort(0);
+    ushort r3 = CanFhq ? ushort(s6.r3 | (s6.r2 & rb)) : ushort(s6.r2 & rb);
+    ushort r2 = s6.r2 | (s6.r1 & rb);
+    ushort r1 = s6.r1 | rb;
+
+    ushort st = straight_bit(is_fl ? fm : r1);
+    ushort lo = r2 & ushort(r2 - 1);
+    ushort p3 = lo & ushort(lo - 1);
+    ushort pri = p3 ? lo : r2;
+    ushort k = r1 ^ pri;
+    k &= ushort(k - 1);
+    k &= ushort(k - ushort(p3 == 0));
+    ushort cat = ushort((r2 != 0) + (lo != 0) + 2 * (r3 != 0));
+
+    bool sf_fl = (st != 0) | is_fl;
+    cat = sf_fl ? ushort(is_fl ? (st ? 8 : 5) : 4) : cat;
+    pri = sf_fl ? (st ? st : ftop) : pri;
+    k   = sf_fl ? ushort(0) : k;
+
+    if (CanFhq) {
+        bool is_fhq = ((r3 != 0) & (lo != 0)) | (r4 != 0);
+        ushort t = r4 ? r4 : msb16(r3);
+        cat = is_fhq ? ushort(r4 ? 7 : 6) : cat;
+        pri = is_fhq ? t : pri;
+        k   = is_fhq ? msb16(ushort((r4 ? r1 : r2) ^ t)) : k;
+    }
+    return (uint(cat) << 26) | (uint(pri) << 13) | uint(k);
+}
+
+// Incremental 5 -> 7 evaluator (for flop rollouts; t1/t2 shared by hero & villain)
+template <bool CanFl, bool CanFhq>
+inline uint eval_add2_t(State5 s5, ushort s1, ushort rb1, ushort s2, ushort rb2, ushort t1, ushort t2) {
+    bool is_fl = false;
+    ushort fm = 0, ftop = 0;
+    if (CanFl) {
+        bool h1 = (s1 == s5.fsuit);
+        bool h2 = (s2 == s5.fsuit);
+        ushort fcnt7 = s5.fcnt + ushort(h1) + ushort(h2);
+        is_fl = (fcnt7 >= 5);
+        fm = s5.fmask | (h1 ? rb1 : ushort(0)) | (h2 ? rb2 : ushort(0));
+        ushort f1 = fm & ushort(fm - 1);
+        ftop = (fcnt7 >= 7) ? ushort(f1 & ushort(f1 - 1)) : ((fcnt7 >= 6) ? f1 : fm);
+    }
+
+    ushort r1 = s5.r1 | t1;
+    ushort r2, r3, r4;
+    if (CanFhq) {
+        r4 = s5.r4 | (s5.r3 & t1) | (s5.r2 & t2);
+        r3 = s5.r3 | (s5.r2 & t1) | (s5.r1 & t2);
+        r2 = s5.r2 | (s5.r1 & t1) | t2;
+    } else {
+        r4 = 0;
+        r3 = s5.r1 & t2;
+        r2 = (s5.r1 & t1) | t2;
     }
 
     ushort st = straight_bit(is_fl ? fm : r1);
@@ -103,7 +233,6 @@ inline uint eval_hand_t(ushort4 s) {
         pri = is_fhq ? t : pri;
         k   = is_fhq ? msb16(ushort((r4 ? r1 : r2) ^ t)) : k;
     }
-
     return (uint(cat) << 26) | (uint(pri) << 13) | uint(k);
 }
 
@@ -152,12 +281,12 @@ kernel void eval_stream_write(device const ushort4* in [[buffer(0)]],
                               uint gid [[thread_position_in_grid]]) {
     uint base = gid * 4;
     if (base + 3 < n) {
-        out[base + 0] = eval_hand_t<true, true>(in[base + 0]);
-        out[base + 1] = eval_hand_t<true, true>(in[base + 1]);
-        out[base + 2] = eval_hand_t<true, true>(in[base + 2]);
-        out[base + 3] = eval_hand_t<true, true>(in[base + 3]);
+        out[base + 0] = eval_hand(in[base + 0]);
+        out[base + 1] = eval_hand(in[base + 1]);
+        out[base + 2] = eval_hand(in[base + 2]);
+        out[base + 3] = eval_hand(in[base + 3]);
     } else {
-        for (uint i = base; i < n && i < base + 4; ++i) out[i] = eval_hand_t<true, true>(in[i]);
+        for (uint i = base; i < n && i < base + 4; ++i) out[i] = eval_hand(in[i]);
     }
 }
 
@@ -175,12 +304,12 @@ kernel void eval_stream_hist(device const ushort4* in [[buffer(0)]],
     uint base = gid * 16;
     uint end = min(base + 16, n);
     for (uint i = base; i < end; ++i) {
-        accum_3x10(eval_hand_t<true, true>(in[i]) >> 26, b0, b1, b2);
+        accum_3x10(eval_hand(in[i]) >> 26, b0, b1, b2);
     }
     reduce_3x10(b0, b1, b2, sh, hist, tid);
 }
 
-// Workload C: Exhaustive C(52,7) = 133,784,560 enumeration in GPU registers
+// Workload C: Exhaustive C(52,7) = 133,784,560 enumeration with incremental 6->7
 struct PrefixWork {
     ushort4 h;
     ushort f_start;
@@ -201,55 +330,52 @@ kernel void eval_c52_7(device const PrefixWork* prefixes [[buffer(0)]],
     uint b0 = 0, b1 = 0, b2 = 0;
     if (gid < num_prefixes) {
         PrefixWork pw = prefixes[gid];
-        ushort4 hv = pw.h;
+        State5 s5 = make_state5(pw.h);
         uint fs = pw.f_start, fe = pw.f_end, fl = pw.flags;
         if (fe == 52) {
             for (uint g = fs; g < 52; ++g)
-                accum_3x10(eval_hand_t<true, true>(hv | DECK[g]) >> 26, b0, b1, b2);
+                accum_3x10(eval_add7_t<true, true>(s5, DECK_P16[g]) >> 26, b0, b1, b2);
         } else if (fl == 0) {
             for (uint f = fs; f < 51; ++f) {
-                ushort4 h6 = hv | DECK[f];
-                for (uint g = f + 1; g < 52; ++g) accum_3x10(eval_hand_t<false, false>(h6 | DECK[g]) >> 26, b0, b1, b2);
+                State5 s6 = add_one(s5, DECK_P16[f]);
+                for (uint g = f + 1; g < 52; ++g)
+                    accum_3x10(eval_add7_t<false, false>(s6, DECK_P16[g]) >> 26, b0, b1, b2);
             }
         } else if (fl == 1) {
             for (uint f = fs; f < 51; ++f) {
-                ushort4 h6 = hv | DECK[f];
-                for (uint g = f + 1; g < 52; ++g) accum_3x10(eval_hand_t<true, false>(h6 | DECK[g]) >> 26, b0, b1, b2);
+                State5 s6 = add_one(s5, DECK_P16[f]);
+                for (uint g = f + 1; g < 52; ++g)
+                    accum_3x10(eval_add7_t<true, false>(s6, DECK_P16[g]) >> 26, b0, b1, b2);
             }
         } else if (fl == 2) {
             for (uint f = fs; f < 51; ++f) {
-                ushort4 h6 = hv | DECK[f];
-                for (uint g = f + 1; g < 52; ++g) accum_3x10(eval_hand_t<false, true>(h6 | DECK[g]) >> 26, b0, b1, b2);
+                State5 s6 = add_one(s5, DECK_P16[f]);
+                for (uint g = f + 1; g < 52; ++g)
+                    accum_3x10(eval_add7_t<false, true>(s6, DECK_P16[g]) >> 26, b0, b1, b2);
             }
         } else {
             for (uint f = fs; f < 51; ++f) {
-                ushort4 h6 = hv | DECK[f];
-                for (uint g = f + 1; g < 52; ++g) accum_3x10(eval_hand_t<true, true>(h6 | DECK[g]) >> 26, b0, b1, b2);
+                State5 s6 = add_one(s5, DECK_P16[f]);
+                for (uint g = f + 1; g < 52; ++g)
+                    accum_3x10(eval_add7_t<true, true>(s6, DECK_P16[g]) >> 26, b0, b1, b2);
             }
         }
     }
     reduce_3x10(b0, b1, b2, sh, hist, tid);
 }
 
-// Workload D: Simdgroup-cooperative exact flop equity rollout (990 runouts x 2)
+// Workload D: Simdgroup-cooperative exact flop equity rollout (incremental 5->7)
 struct FlopMatchup {
     ushort4 hero5;
     ushort4 villain5;
     ulong dead_mask;
 };
 
-inline uint base5_flags(ushort4 s) {
-    ushort4 c = popcount(s);
-    bool can_fl = (max(max(c.x, c.y), max(c.z, c.w)) >= 3);
-    ushort r2 = (s.x & s.y) | (s.z & s.w) | ((s.x | s.y) & (s.z | s.w));
-    return uint(can_fl) | (uint(r2 != 0) << 1);
-}
-
-inline uint eval_with_flags(ushort4 s, uint fl) {
-    if (fl == 0) return eval_hand_t<false, false>(s);
-    if (fl == 1) return eval_hand_t<true, false>(s);
-    if (fl == 2) return eval_hand_t<false, true>(s);
-    return eval_hand_t<true, true>(s);
+inline uint eval_add2_flags(State5 s5, uint fl, ushort s1, ushort rb1, ushort s2, ushort rb2, ushort t1, ushort t2) {
+    if (fl == 0) return eval_add2_t<false, false>(s5, s1, rb1, s2, rb2, t1, t2);
+    if (fl == 1) return eval_add2_t<true,  false>(s5, s1, rb1, s2, rb2, t1, t2);
+    if (fl == 2) return eval_add2_t<false, true >(s5, s1, rb1, s2, rb2, t1, t2);
+    return eval_add2_t<true, true>(s5, s1, rb1, s2, rb2, t1, t2);
 }
 
 kernel void eval_flop_equity(device const FlopMatchup* jobs [[buffer(0)]],
@@ -259,31 +385,36 @@ kernel void eval_flop_equity(device const FlopMatchup* jobs [[buffer(0)]],
                              uint tgid [[threadgroup_position_in_grid]],
                              uint sg_id [[simdgroup_index_in_threadgroup]],
                              uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup ushort4 rem_tg[8][48];
+    threadgroup ushort rem_tg[8][48];
     uint job_id = tgid * 8 + sg_id;
     if (job_id >= num_jobs) return;
 
     FlopMatchup job = jobs[job_id];
-    ushort4 h5 = job.hero5;
-    ushort4 v5 = job.villain5;
     ulong live = (~job.dead_mask) & ((1ul << 52) - 1ul);
 
     uint lo32 = uint(live);
     uint hi20 = uint(live >> 32);
-    if (((lo32 >> lane) & 1u) != 0u) rem_tg[sg_id][popcount(lo32 & ((1u << lane) - 1u))] = DECK[lane];
+    if (((lo32 >> lane) & 1u) != 0u) rem_tg[sg_id][popcount(lo32 & ((1u << lane) - 1u))] = DECK_P16[lane];
     uint lo_cnt = popcount(lo32);
-    if (lane < 20 && (((hi20 >> lane) & 1u) != 0u)) rem_tg[sg_id][lo_cnt + popcount(hi20 & ((1u << lane) - 1u))] = DECK[32 + lane];
+    if (lane < 20 && (((hi20 >> lane) & 1u) != 0u)) rem_tg[sg_id][lo_cnt + popcount(hi20 & ((1u << lane) - 1u))] = DECK_P16[32 + lane];
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint h_fl = base5_flags(h5);
-    uint v_fl = base5_flags(v5);
+    State5 hs5 = make_state5(job.hero5);
+    State5 vs5 = make_state5(job.villain5);
+    uint h_fl = hs5.flags;
+    uint v_fl = vs5.flags;
 
     uint wins = 0, ties = 0, losses = 0;
     for (uint p = lane; p < 990; p += 32) {
         uchar2 ij = pairs[p];
-        ushort4 tr = rem_tg[sg_id][ij.x] | rem_tg[sg_id][ij.y];
-        uint sh = eval_with_flags(h5 | tr, h_fl);
-        uint sv = eval_with_flags(v5 | tr, v_fl);
+        ushort c1 = rem_tg[sg_id][ij.x];
+        ushort c2 = rem_tg[sg_id][ij.y];
+        ushort s1 = c1 >> 13, rb1 = c1 & 0x1FFFu;
+        ushort s2 = c2 >> 13, rb2 = c2 & 0x1FFFu;
+        ushort t1 = rb1 | rb2, t2 = rb1 & rb2;
+
+        uint sh = eval_add2_flags(hs5, h_fl, s1, rb1, s2, rb2, t1, t2);
+        uint sv = eval_add2_flags(vs5, v_fl, s1, rb1, s2, rb2, t1, t2);
         wins   += uint(sh > sv);
         ties   += uint(sh == sv);
         losses += uint(sh < sv);

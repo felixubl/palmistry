@@ -14,8 +14,8 @@ It evaluates about **380–420 million hands per second** one hand at a time on 
 of an Apple M4 Pro, about **1550–1590 million per second** when hands arrive in bulk
 through a two-pass eight-wide NEON path that produces bit-identical scores,
 **14.3–15.2 billion hands per second** across all fourteen CPU cores, and up to
-**51 billion hands per second** on the same chip's Metal GPU (enumerating all
-133,784,560 seven-card hands in **2.89 ms**). On one core the CPU batch path
+**53 billion hands per second** on the same chip's Metal GPU (enumerating all
+133,784,560 seven-card hands in **2.52 ms**). On one core the CPU batch path
 virtually ties [OMPEval](https://github.com/zekyll/OMPEval)'s ~200 KB table; across
 all cores it pulls ahead of both OMPEval and a custom 130 KB L1 table. As far as I
 can measure that makes it the fastest table-free 7-card evaluator available.
@@ -648,8 +648,8 @@ verified against the CPU evaluator with zero mismatches):
 |---|---:|---:|---:|---|
 | Stream 16M hands (128 MB in + 64 MB out) | 18.86 | 19.30 | 0.89 ms | 226 GB/s (DRAM-bound) |
 | Stream 16M hands -> histogram (128 MB read) | 27.09 | 28.19 | 0.62 ms | 217 GB/s (DRAM-bound) |
-| Exhaustive `C(52, 7)` (133,784,560 hands) | **46.31** | **46.46** | **2.89 ms** | exact 9-category histogram |
-| Exact flop equity rollouts (262k x 990 x 2) | **50.98** | **51.03** | **10.18 ms** | **25.7M matchups/s** |
+| Exact flop equity rollouts (262k x 990 x 2) | **50.98** | **53.78** | **9.9–10.2 ms** | **25.7–26.5M matchups/s** |
+| Exhaustive `C(52, 7)` (133,784,560 hands) | **53.17** | **53.31** | **2.52 ms** | exact 9-category histogram |
 
 The split between the first two rows and the last two is the main takeaway:
 
@@ -660,16 +660,19 @@ The split between the first two rows and the last two is the main takeaway:
   that to 27.1 Ghand/s, still memory-bound at 217 GB/s.
 - **Generating or combining hands in registers removes the memory wall.** When the
   GPU enumerates `C(52, 7)` or rolls out all 990 turn+river combinations of a flop
-  matchup, per-hand DRAM traffic drops to zero and throughput jumps to **46–51
-  billion hands a second**. Three details mattered for getting there: grouping the
+  matchup, per-hand DRAM traffic drops to zero and throughput jumps to **50–53
+  billion hands a second**. Four details mattered for getting there: grouping the
   5-card `C(52, 7)` prefixes by their fifth card so all 32 threads in a simdgroup
   share identical loop bounds; packing the nine histogram counts into three 32-bit
   `uint`s (3 x 10 bits) instead of a spilled local array or emulated 64-bit shifts;
-  and pruning impossible flushes (`max_suit <= 2`) and full houses/quads (five
-  distinct ranks) uniformly from the 5-card base before entering the inner loop.
-  For flop rollouts, one 32-thread simdgroup cooperates on each matchup using 360 B
-  of threadgroup SRAM for the 45 live cards, evaluating 25.7 million complete
-  990-runout matchups per second.
+  keeping a precomputed 5- or 6-card `State5` so incremental updates add the final
+  1–2 cards without rerunning `popcount` or the 4-suit sorting network (since at
+  most one suit can hold >= 3 cards in a 5-card hand); and pruning impossible
+  flushes (`max_suit <= 2`) and full houses/quads (five distinct ranks) uniformly
+  from the 5-card base before entering the inner loop. For flop rollouts, one
+  32-thread simdgroup cooperates on each matchup using 96 B of threadgroup SRAM per
+  simdgroup for the 45 live cards, evaluating ~26 million complete 990-runout
+  matchups per second.
 
 ## Correctness
 
