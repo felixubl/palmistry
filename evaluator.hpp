@@ -10,6 +10,7 @@
 
 #include <arm_neon.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -250,28 +251,45 @@ inline uint16x8_t vpopcount16(uint16x8_t x) noexcept {
     return vpaddlq_u8(vcntq_u8(vreinterpretq_u8_u16(x)));
 }
 
-// Isolate the highest set bit. A zero lane gives clz 16, hence a shift of -1,
-// hence 1 >> 1 == 0, so unlike the scalar msb16 this one is defined at zero and
-// needs no sentinel.
+// Isolate the highest set bit. Negative USHL shifts right; a zero lane gives
+// clz 16, hence a shift of -16, hence 0x8000 >> 16 == 0, so unlike the scalar
+// msb16 this one is defined at zero and needs no sentinel or `15` constant.
 inline uint16x8_t vmsb(uint16x8_t x) noexcept {
-    const int16x8_t sh = vsubq_s16(vdupq_n_s16(15), vreinterpretq_s16_u16(vclzq_u16(x)));
-    return vshlq_u16(vdupq_n_u16(1), sh);
+    const int16x8_t neg_clz = vnegq_s16(vreinterpretq_s16_u16(vclzq_u16(x)));
+    return vshlq_u16(vdupq_n_u16(0x8000u), neg_clz);
 }
 
 // Bit of each lane's best straight, or 0. Same widened 14-bit frame as
-// straight_bit, but marking each run at its lowest rank, because the reason the
-// scalar version marks the top is to free bit 0 for a clz sentinel and vmsb
-// does not need one.
+// straight_bit (built with shift-left-insert to avoid an extra OR), marking
+// each run at its top rank in bits 4..13 so `0x4000 >> clz(tops)` lands
+// directly on the rank bit in bits 3..12 — defined at zero and needing no
+// final shift.
 inline uint16x8_t vstraight_bit(uint16x8_t mask) noexcept {
-    const uint16x8_t m = vorrq_u16(vshlq_n_u16(mask, 1), vshrq_n_u16(mask, 12));
+    const uint16x8_t m = vsliq_n_u16(vshrq_n_u16(mask, 12), mask, 1);
     const uint16x8_t a = vandq_u16(m, vshrq_n_u16(m, 1));
     const uint16x8_t b = vandq_u16(a, vshrq_n_u16(a, 2));
-    const uint16x8_t starts = vandq_u16(b, vshrq_n_u16(m, 4));
-    return vshlq_n_u16(vmsb(starts), 3);
+    const uint16x8_t tops = vandq_u16(m, vshlq_n_u16(b, 4));
+    const int16x8_t neg_clz = vnegq_s16(vreinterpretq_s16_u16(vclzq_u16(tops)));
+    return vshlq_u16(vdupq_n_u16(0x4000u), neg_clz);
 }
 
 // Lane-wise "is this mask non-zero", as 0 or 0xFFFF.
 inline uint16x8_t vany(uint16x8_t x) noexcept { return vtstq_u16(x, x); }
+
+// Pack `category << 26 | primary << 13 | secondary` into eight little-endian
+// uint32_t scores without widening to 32 bits: primary straddles bit 16 by
+// three bits, so two shift-left-inserts build the low and high halfwords and
+// ST2 interleaves them straight into memory.
+[[gnu::always_inline]] inline void vstore_scores(
+    Score* out, uint16x8_t category, uint16x8_t primary, uint16x8_t secondary
+) noexcept {
+    const uint16x8_t lo16 = vsliq_n_u16(secondary, primary, 13);
+    const uint16x8_t hi16 = vsliq_n_u16(vshrq_n_u16(primary, 3), category, 10);
+    uint16x8x2_t packed;
+    packed.val[0] = lo16;
+    packed.val[1] = hi16;
+    vst2q_u16(reinterpret_cast<uint16_t*>(out), packed);
+}
 
 // ---------------------------------------------------------------------------
 // 7. The evaluator
@@ -363,55 +381,76 @@ struct Evaluator {
     }
 
     // -----------------------------------------------------------------------
-    // Eight at a time.
+    // Eight at a time, two-pass deferred rare.
     //
-    // Same evaluator, eight hands wide. Two things make that pay rather than
-    // merely work.
+    // Same evaluator, eight hands wide. Three ideas make it substantially
+    // faster than both the scalar path and a naive single-pass NEON cascade:
     //
-    // The transpose costs one instruction. Vector code wants one register per
-    // suit holding eight hands, which is the transpose of one word per hand
-    // holding four suits, and a transpose normally costs a fistful of shuffles.
-    // But eight consecutive Hands are thirty-two consecutive uint16, every
-    // fourth of which is the same suit, so `vld4q_u16` -- a four-way
-    // de-interleaving load -- lands suit s of hand h in val[s] lane h. That is a
-    // dividend on the 16-bit lane stride, which was chosen so a card's code is
-    // its own bit index.
+    // 1. The transpose costs one instruction. Eight consecutive Hands are
+    //    thirty-two consecutive uint16, every fourth of which is the same suit,
+    //    so `vld4q_u16` de-interleaves suit s of hand h into val[s] lane h.
     //
-    // One instruction is not the same as free, and the difference is measurable:
-    // handing this kernel four already-transposed suit-major arrays and loading
-    // them with four plain vld1q_u16 runs about 6% faster. So a caller that
-    // generates its own hands can buy that 6% by storing them suit-major, at the
-    // cost of an API that takes four arrays instead of one. Anyone holding
-    // ordinary Hands pays the 6% and should, since the alternative is not a plain
-    // load but an explicit swizzle, which is what LD4 exists to avoid.
+    // 2. Branchless Pass 1 over L1-resident chunks (1024 hands). In a single-
+    //    pass batch kernel, guarding flushes (`widest >= 5`) still mispredicts
+    //    on 1 - 0.9694^8 = 22% of random batches, while full house (2.60%) and
+    //    quads (0.17%) execute ~19 NEON ops on 100% of batches for 2.76% of
+    //    hands. Instead, Pass 1 is completely branchless: it scores High Card,
+    //    Pair, Two Pair, Trips and Straight (94.2% of hands) directly into
+    //    `out`, packs all four suit counts into bytes via `vpaddq_u8` to flag
+    //    flushes with an integer carry test `(cm + 0x03..) & 0x08..`, flags
+    //    full house / quads with `vqmovn_u16`, and records flagged batch
+    //    indices branchlessly into two separate stack queues.
     //
-    // Being branchless stops being a liability. Eight hands in one register
-    // disagree about their category, so the cascade has to become a chain of
-    // selects that computes a candidate for every category: exactly the design
-    // measured at less than half the scalar speed. Scalar, that work serves one
-    // hand. Here it serves eight, and the same arithmetic that sank it is what
-    // makes it win. The chain runs weakest category first so the last write
-    // wins, and every candidate is only ever selected where it is genuinely
-    // that category, so nothing needs clamping.
-    //
-    // Branches come back, per batch instead of per hand. A lane cannot branch,
-    // but eight lanes can agree that none of them needs the rare work. A flush
-    // is 3.06% of hands, so 0.969^8 = 78% of batches skip the flush block, which
-    // is 37 of the kernel's instructions, for one horizontal max and a branch
-    // the predictor gets right nearly four times in five.
-    //
-    // Do not add a second one over the multiples block. It looks like the same
-    // trade and it is not: trips or better is 7.6% of hands, so 0.924^8 = 53% of
-    // batches skip, which is a coin flip, and a coin flip is the one thing a
-    // branch predictor cannot do anything with. Measured at 27% slower, against
-    // a flush guard that is worth about 13%. The frequency that makes a
-    // per-batch guard pay is the low one, not the middling one.
-    [[gnu::always_inline]] static void evaluate8(const Hand* in, Score* out) noexcept {
+    // 3. Compacted NEON Pass 2. Keeping Flush/SF (3.06%) and Full House/Quads
+    //    (2.76%) in separate queues avoids any category branch misprediction
+    //    between them. Each queue gathers only its rare hands (still hot in L1)
+    //    and scores them eight at a time with dedicated NEON kernels, falling
+    //    back to specialized scalar helpers for the <8 remainder.
+    [[gnu::always_inline]] static Score evaluate_known_flush(Hand hand) noexcept {
+        const FlushInfo f = flush_info(hand);
+        const uint32_t shift = flush_shift(f.hit);
+        const uint16_t mask = uint16_t((hand >> shift) & RankMask);
+        const uint16_t sf = straight_bit(mask);
+        if (__builtin_expect(sf != 0, 0)) return pack_score(uint32_t(Category::StraightFlush), sf, 0);
+        const uint32_t count = uint32_t((f.counts >> shift) & 0xFu);
+        return pack_score(uint32_t(Category::Flush), keep_top5(mask, count), 0);
+    }
+
+    [[gnu::always_inline]] static Score evaluate_known_fhq(Hand hand) noexcept {
+        const Multiplicity m = multiplicity(hand);
+        if (__builtin_expect(m.quads != 0, 0)) {
+            return pack_score(uint32_t(Category::Quads), m.quads, msb16(uint16_t(m.ones ^ m.quads)));
+        }
+        const uint16_t trip = msb16(m.threes);
+        const uint16_t pair = uint16_t(m.twos ^ trip);
+        return pack_score(uint32_t(Category::FullHouse), trip, msb16(pair));
+    }
+
+    [[gnu::always_inline]] static void evaluate8_known_flush(const Hand* in, Score* out) noexcept {
         const uint16x8x4_t t = vld4q_u16(reinterpret_cast<const uint16_t*>(in));
         const uint16x8_t s0 = t.val[0], s1 = t.val[1], s2 = t.val[2], s3 = t.val[3];
+        const uint16x8_t c0 = vpopcount16(s0), c1 = vpopcount16(s1);
+        const uint16x8_t c2 = vpopcount16(s2), c3 = vpopcount16(s3);
+        const uint16x8_t five = vdupq_n_u16(5);
+        const uint16x8_t m0 = vcgeq_u16(c0, five);
+        const uint16x8_t m1 = vcgeq_u16(c1, five);
+        const uint16x8_t m2 = vcgeq_u16(c2, five);
+        const uint16x8_t fmask = vbslq_u16(m0, s0, vbslq_u16(m1, s1, vbslq_u16(m2, s2, s3)));
+        const uint16x8_t fcount = vbslq_u16(m0, c0, vbslq_u16(m1, c1, vbslq_u16(m2, c2, c3)));
+        const uint16x8_t drop1 = vdrop_low(fmask);
+        const uint16x8_t top5 = vbslq_u16(vcgeq_u16(fcount, vdupq_n_u16(6)),
+                                          vbslq_u16(vcgeq_u16(fcount, vdupq_n_u16(7)),
+                                                    vdrop_low(drop1), drop1),
+                                          fmask);
+        const uint16x8_t sf = vstraight_bit(fmask);
+        const uint16x8_t is_sf = vany(sf);
+        vstore_scores(out, vbslq_u16(is_sf, vdupq_n_u16(8), five),
+                      vbslq_u16(is_sf, sf, top5), vdupq_n_u16(0));
+    }
 
-        // multiplicity()'s sorting network. The lanes arrive already separated,
-        // so pairing them needs no shifting at all.
+    [[gnu::always_inline]] static void evaluate8_known_fhq(const Hand* in, Score* out) noexcept {
+        const uint16x8x4_t t = vld4q_u16(reinterpret_cast<const uint16_t*>(in));
+        const uint16x8_t s0 = t.val[0], s1 = t.val[1], s2 = t.val[2], s3 = t.val[3];
         const uint16x8_t pa = vandq_u16(s0, s1), pb = vorrq_u16(s0, s1);
         const uint16x8_t pc = vandq_u16(s2, s3), pd = vorrq_u16(s2, s3);
         const uint16x8_t u = vorrq_u16(pa, pc), v = vandq_u16(pb, pd);
@@ -420,97 +459,181 @@ struct Evaluator {
         const uint16x8_t threes = vandq_u16(u, v);
         const uint16x8_t quads = vandq_u16(pa, pc);
 
-        // Four cnt/uaddlp pairs cover all four suits of all eight hands, and
-        // their horizontal max decides whether this batch touches flushes.
-        const uint16x8_t c0 = vpopcount16(s0), c1 = vpopcount16(s1);
-        const uint16x8_t c2 = vpopcount16(s2), c3 = vpopcount16(s3);
-        const uint16_t widest = vmaxvq_u16(vmaxq_u16(vmaxq_u16(c0, c1), vmaxq_u16(c2, c3)));
-
-        const uint16x8_t st = vstraight_bit(ones);
-
-        // The shared common-category tail, lane for lane with the scalar one
-        // except that the ternaries are bsl and the category is summed from
-        // compare masks, which are 0 or 0xFFFF, i.e. 0 or -1. Trips does reach
-        // this tail, unlike in the scalar path, because here there is no branch
-        // to leave through and the `threes` term costs two instructions.
-        const uint16x8_t pair_lo = vdrop_low(twos);
-        const uint16x8_t three_pairs = vany(vdrop_low(pair_lo));
-        const uint16x8_t any_threes = vany(threes);
-        uint16x8_t primary = vbslq_u16(three_pairs, pair_lo, twos);
-        const uint16x8_t trimmed = vdrop_low(veorq_u16(ones, primary));
-        uint16x8_t secondary = vbslq_u16(three_pairs, trimmed, vdrop_low(trimmed));
-        uint16x8_t category = vsubq_u16(vsubq_u16(vdupq_n_u16(0), vany(twos)), vany(pair_lo));
-        category = vsubq_u16(category, vshlq_n_u16(any_threes, 1));
-
-        const uint16x8_t is_straight = vany(st);
-        category = vbslq_u16(is_straight, vdupq_n_u16(4), category);
-        primary = vbslq_u16(is_straight, st, primary);
-        secondary = vbicq_u16(secondary, is_straight);
-
-        // Quads and a full house both need three of a rank, so one horizontal
-        // max gates both. When no lane has trips these selects would all be
-        // no-ops anyway, which is what makes skipping them exact.
         const uint16x8_t trip = vmsb(threes);
         const uint16x8_t under = veorq_u16(twos, trip);
-
-        const uint16x8_t is_full = vandq_u16(any_threes, vany(under));
-        category = vbslq_u16(is_full, vdupq_n_u16(6), category);
-        primary = vbslq_u16(is_full, trip, primary);
-        secondary = vbslq_u16(is_full, vmsb(under), secondary);
-
         const uint16x8_t is_quads = vany(quads);
-        category = vbslq_u16(is_quads, vdupq_n_u16(7), category);
-        primary = vbslq_u16(is_quads, quads, primary);
-        secondary = vbslq_u16(is_quads, vmsb(veorq_u16(ones, quads)), secondary);
-
-        // Flush is applied after quads and the full house, which the scalar
-        // cascade cannot do because it returns early. Seven cards cannot hold
-        // both, so the order is free, and taking it puts every flush-dependent
-        // instruction into one contiguous block that 78% of batches jump over.
-        if (widest >= 5) {
-            const uint16x8_t five = vdupq_n_u16(5);
-            uint16x8_t fmask = vandq_u16(s3, vcgeq_u16(c3, five));
-            fmask = vbslq_u16(vcgeq_u16(c2, five), s2, fmask);
-            fmask = vbslq_u16(vcgeq_u16(c1, five), s1, fmask);
-            fmask = vbslq_u16(vcgeq_u16(c0, five), s0, fmask);
-            // A lane whose own hand has no flush leaves fmask zero there, which
-            // then fails every test below without needing a separate guard.
-            const uint16x8_t fcount = vpopcount16(fmask);
-            const uint16x8_t drop1 = vdrop_low(fmask);
-            const uint16x8_t top5 = vbslq_u16(vcgeq_u16(fcount, vdupq_n_u16(6)),
-                                              vbslq_u16(vcgeq_u16(fcount, vdupq_n_u16(7)),
-                                                        vdrop_low(drop1), drop1),
-                                              fmask);
-            const uint16x8_t is_flush = vcgeq_u16(fcount, five);
-            category = vbslq_u16(is_flush, five, category);
-            primary = vbslq_u16(is_flush, top5, primary);
-            secondary = vbicq_u16(secondary, is_flush);
-
-            const uint16x8_t sf = vstraight_bit(fmask);
-            const uint16x8_t is_sf = vany(sf);
-            category = vbslq_u16(is_sf, vdupq_n_u16(8), category);
-            primary = vbslq_u16(is_sf, sf, primary);
-            secondary = vbicq_u16(secondary, is_sf);
-        }
-
-        // category << 26 | primary << 13 | secondary. Pre-scaling the category
-        // by 10 inside 16 bits lets the widening shift supply the other 16.
-        const uint16x8_t cat10 = vshlq_n_u16(category, 10);
-        vst1q_u32(out, vorrq_u32(vorrq_u32(vshll_n_u16(vget_low_u16(cat10), 16),
-                                           vshll_n_u16(vget_low_u16(primary), 13)),
-                                 vmovl_u16(vget_low_u16(secondary))));
-        vst1q_u32(out + 4, vorrq_u32(vorrq_u32(vshll_high_n_u16(cat10, 16),
-                                               vshll_high_n_u16(primary, 13)),
-                                     vmovl_high_u16(secondary)));
+        const uint16x8_t category = vbslq_u16(is_quads, vdupq_n_u16(7), vdupq_n_u16(6));
+        const uint16x8_t primary = vbslq_u16(is_quads, quads, trip);
+        const uint16x8_t secondary = vmsb(vbslq_u16(is_quads, veorq_u16(ones, quads), under));
+        vstore_scores(out, category, primary, secondary);
     }
 
-    // Score n hands. The eight-wide kernel needs its hands contiguous, so a
-    // caller with fewer than eight left over falls back to the scalar path,
+    // Score n hands. Any remainder under eight falls back to the scalar path,
     // which produces bit-identical scores.
     void evaluate_batch(const Hand* in, Score* out, size_t n) const noexcept {
-        size_t i = 0;
-        for (; i + 8 <= n; i += 8) evaluate8(in + i, out + i);
-        for (; i < n; ++i) out[i] = evaluate(in[i]);
+        if (n < 8) {
+            for (size_t i = 0; i < n; ++i) out[i] = evaluate(in[i]);
+            return;
+        }
+
+        constexpr size_t kChunk = 1024;
+        uint64_t fl_mask[kChunk / 8 + 2];
+        uint32_t fl_idx[kChunk / 8 + 2];
+        uint64_t fhq_mask[kChunk / 8 + 2];
+        uint32_t fhq_idx[kChunk / 8 + 2];
+        Hand tmp_h[kChunk];
+        uint32_t tmp_pos[kChunk];
+        Score s8[8];
+
+        const uint16x8_t zero16 = vdupq_n_u16(0);
+        const uint16x8_t one16 = vdupq_n_u16(1);
+        const uint16x8_t two16 = vdupq_n_u16(2);
+        const uint16x8_t four16 = vdupq_n_u16(4);
+
+        const size_t vec_n = n & ~size_t(7);
+        for (size_t base = 0; base < vec_n; base += kChunk) {
+            const size_t end = std::min(base + kChunk, vec_n);
+            size_t n_fl = 0;
+            size_t n_fhq = 0;
+
+            // Pass 1: 100% branchless over 8-hand blocks.
+            for (size_t i = base; i < end; i += 8) {
+                const uint16x8x4_t t = vld4q_u16(reinterpret_cast<const uint16_t*>(in + i));
+                const uint16x8_t s0 = t.val[0], s1 = t.val[1], s2 = t.val[2], s3 = t.val[3];
+
+                // multiplicity()'s sorting network, eight hands wide.
+                const uint16x8_t pa = vandq_u16(s0, s1), pb = vorrq_u16(s0, s1);
+                const uint16x8_t pc = vandq_u16(s2, s3), pd = vorrq_u16(s2, s3);
+                const uint16x8_t u = vorrq_u16(pa, pc), v = vandq_u16(pb, pd);
+                const uint16x8_t ones = vorrq_u16(pb, pd);
+                const uint16x8_t twos = vorrq_u16(u, v);
+                const uint16x8_t threes = vandq_u16(u, v);
+                const uint16x8_t quads = vandq_u16(pa, pc);
+
+                // All four suit counts packed into bytes (each 0..7): four cnt +
+                // two addp + two umax, then one integer carry test flags lanes >= 5.
+                const uint8x16_t c01 = vpaddq_u8(vcntq_u8(vreinterpretq_u8_u16(s0)),
+                                                 vcntq_u8(vreinterpretq_u8_u16(s1)));
+                const uint8x16_t c23 = vpaddq_u8(vcntq_u8(vreinterpretq_u8_u16(s2)),
+                                                 vcntq_u8(vreinterpretq_u8_u16(s3)));
+                const uint8x16_t cmax16 = vmaxq_u8(c01, c23);
+                const uint8x8_t cmax8 = vmax_u8(vget_low_u8(cmax16), vget_high_u8(cmax16));
+                const uint64_t cm64 = vget_lane_u64(vreinterpret_u64_u8(cmax8), 0);
+                const uint64_t fl_bits =
+                    (cm64 + 0x0303030303030303ull) & 0x0808080808080808ull;
+                fl_mask[n_fl] = fl_bits;
+                fl_idx[n_fl] = uint32_t(i);
+                n_fl += (fl_bits != 0);
+
+                // Straight runs: test `tops` directly so category/secondary do
+                // not wait on clz + neg + ushl.
+                const uint16x8_t m = vsliq_n_u16(vshrq_n_u16(ones, 12), ones, 1);
+                const uint16x8_t a = vandq_u16(m, vshrq_n_u16(m, 1));
+                const uint16x8_t b = vandq_u16(a, vshrq_n_u16(a, 2));
+                const uint16x8_t tops = vandq_u16(m, vshlq_n_u16(b, 4));
+                const uint16x8_t st = vshlq_u16(
+                    vdupq_n_u16(0x4000u), vnegq_s16(vreinterpretq_s16_u16(vclzq_u16(tops))));
+                const uint16x8_t is_straight = vany(tops);
+
+                // Common tail (high card, pair, two pair, bare trips). `no_3p`
+                // is -1 when not three pairs and 0 when three pairs, so adding
+                // it to `trimmed` drops the second lowest bit iff not three pairs.
+                const uint16x8_t pair_lo = vandq_u16(twos, vsubq_u16(twos, one16));
+                const uint16x8_t has_pair_lo = vany(pair_lo);
+                const uint16x8_t tp3 = vandq_u16(pair_lo, vsubq_u16(pair_lo, one16));
+                const uint16x8_t no_3p = vceqq_u16(tp3, zero16);
+
+                uint16x8_t primary = vbslq_u16(no_3p, twos, pair_lo);
+                const uint16x8_t rest = veorq_u16(ones, primary);
+                const uint16x8_t trimmed = vandq_u16(rest, vsubq_u16(rest, one16));
+                uint16x8_t secondary = vandq_u16(trimmed, vaddq_u16(trimmed, no_3p));
+
+                const uint16x8_t any_threes = vany(threes);
+                uint16x8_t category =
+                    vsubq_u16(vsubq_u16(vandq_u16(any_threes, two16), vany(twos)), has_pair_lo);
+
+                category = vbslq_u16(is_straight, four16, category);
+                primary = vbslq_u16(is_straight, st, primary);
+                secondary = vbicq_u16(secondary, is_straight);
+
+                vstore_scores(out + i, category, primary, secondary);
+
+                // Full house iff threes && >=2 ranks in twos (has_pair_lo);
+                // saturating narrow preserves non-zero high rank bits in u8.
+                const uint16x8_t fhq_raw = vorrq_u16(vandq_u16(threes, has_pair_lo), quads);
+                const uint64_t fhq_bits =
+                    vget_lane_u64(vreinterpret_u64_u8(vqmovn_u16(fhq_raw)), 0);
+                fhq_mask[n_fhq] = fhq_bits;
+                fhq_idx[n_fhq] = uint32_t(i);
+                n_fhq += (fhq_bits != 0);
+            }
+
+            // Pass 2a: Full house & quads (~2.76% of hands), compacted into NEON.
+            size_t cnt = 0;
+            for (size_t k = 0; k < n_fhq; ++k) {
+                const size_t idx = fhq_idx[k];
+                uint64_t m = fhq_mask[k];
+                const uint32_t l0 = uint32_t(__builtin_ctzll(m) >> 3);
+                tmp_h[cnt] = in[idx + l0];
+                tmp_pos[cnt] = uint32_t(idx) + l0;
+                ++cnt;
+                m &= ~(0xFFull << (l0 << 3));
+                const uint32_t l1 = m ? uint32_t(__builtin_ctzll(m) >> 3) : 0u;
+                tmp_h[cnt] = in[idx + l1];
+                tmp_pos[cnt] = uint32_t(idx) + l1;
+                cnt += (m != 0);
+                m &= ~(0xFFull << (l1 << 3));
+                if (__builtin_expect(m != 0, 0)) {
+                    do {
+                        const uint32_t lane = uint32_t(__builtin_ctzll(m) >> 3);
+                        m &= ~(0xFFull << (lane << 3));
+                        tmp_h[cnt] = in[idx + lane];
+                        tmp_pos[cnt] = uint32_t(idx) + lane;
+                        ++cnt;
+                    } while (m != 0);
+                }
+            }
+            size_t j = 0;
+            for (; j + 8 <= cnt; j += 8) {
+                evaluate8_known_fhq(tmp_h + j, s8);
+                for (size_t u = 0; u < 8; ++u) out[tmp_pos[j + u]] = s8[u];
+            }
+            for (; j < cnt; ++j) out[tmp_pos[j]] = evaluate_known_fhq(tmp_h[j]);
+
+            // Pass 2b: Flushes & straight flushes (~3.06% of hands), compacted into NEON.
+            cnt = 0;
+            for (size_t k = 0; k < n_fl; ++k) {
+                const size_t idx = fl_idx[k];
+                uint64_t m = fl_mask[k];
+                const uint32_t l0 = uint32_t(__builtin_ctzll(m) >> 3);
+                tmp_h[cnt] = in[idx + l0];
+                tmp_pos[cnt] = uint32_t(idx) + l0;
+                ++cnt;
+                m &= m - 1;
+                const uint32_t l1 = m ? uint32_t(__builtin_ctzll(m) >> 3) : 0u;
+                tmp_h[cnt] = in[idx + l1];
+                tmp_pos[cnt] = uint32_t(idx) + l1;
+                cnt += (m != 0);
+                m &= m - 1;
+                if (__builtin_expect(m != 0, 0)) {
+                    do {
+                        const uint32_t lane = uint32_t(__builtin_ctzll(m) >> 3);
+                        m &= m - 1;
+                        tmp_h[cnt] = in[idx + lane];
+                        tmp_pos[cnt] = uint32_t(idx) + lane;
+                        ++cnt;
+                    } while (m != 0);
+                }
+            }
+            j = 0;
+            for (; j + 8 <= cnt; j += 8) {
+                evaluate8_known_flush(tmp_h + j, s8);
+                for (size_t u = 0; u < 8; ++u) out[tmp_pos[j + u]] = s8[u];
+            }
+            for (; j < cnt; ++j) out[tmp_pos[j]] = evaluate_known_flush(tmp_h[j]);
+        }
+
+        for (size_t i = vec_n; i < n; ++i) out[i] = evaluate(in[i]);
     }
 };
 

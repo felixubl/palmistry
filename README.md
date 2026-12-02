@@ -10,10 +10,10 @@ This one has no table at all. Its entire data footprint is zero bytes. A hand
 lives in a single 64-bit integer, and both its category and its kickers are
 extracted by bit manipulation on that one word.
 
-It evaluates about **410 million hands per second** one hand at a time on one core
-of an Apple M4 Pro, about **1060 million per second** when hands arrive in bulk,
-through an eight-wide NEON path that produces bit-identical scores, and about
-**9.3 billion per second** across all fourteen cores. As far as I can measure that
+It evaluates about **380–410 million hands per second** one hand at a time on one core
+of an Apple M4 Pro, about **1550 million per second** when hands arrive in bulk,
+through a two-pass eight-wide NEON path that produces bit-identical scores, and about
+**14.3 billion per second** across all fourteen cores. As far as I can measure that
 makes it the fastest table-free 7-card evaluator available.
 
 The techniques it uses are mostly not mine. See [Prior art](#prior-art) at the
@@ -21,22 +21,24 @@ bottom, which is the most important section in this file.
 
 ## The numbers
 
-Apple M4 Pro, one core, evaluating prebuilt `Hand`s:
+Apple M4 Pro, one core, evaluating prebuilt `Hand`s (`make bench`):
 
 | | Mhand/s | ns/hand | workload |
 |---|---|---|---|
-| `evaluate`, one hand at a time | 409 | 2.44 | 2M random hands, best of 9 x 7 runs |
-| `evaluate_batch`, eight at a time | 1062 | 0.94 | 2M random hands, best of 9 x 7 runs |
-| Lexicographic C(52,7), scalar | 449 | 2.23 | all 133,784,560 hands, best of 3 x 7 runs |
-| Lexicographic C(52,7), batch | 784 | 1.28 | all 133,784,560 hands, best of 3 x 7 runs |
+| `evaluate`, one hand at a time | 382 | 2.62 | 2M random hands, best of 9 |
+| `evaluate_batch`, eight at a time | **1553** | **0.64** | 2M random hands, best of 9 |
+| Lexicographic C(52,7), scalar | 436 | 2.29 | all 133,784,560 hands, best of 3 |
+| Lexicographic C(52,7), batch | **872** | **1.15** | all 133,784,560 hands, best of 3 |
 
 > **Trust ratios over absolutes.** The same binary on the same idle machine drifts
 > by around 6% between sittings, presumably thermal: the immediately preceding
 > version of this evaluator measured 285.6 Mhand/s early in one session and 268.3
 > late in it, with identical code. So every speedup claim here comes from running
 > the binaries alternately within one sitting, never from comparing numbers taken
-> at different times. Measured that way, against the previous version:
-> **1.53x** for the scalar path and **3.88x** for the batch path.
+> at different times. Measured back-to-back in the same sitting against the
+> single-pass NEON `evaluate_batch` it replaced (957 Mhand/s random, 733 Mhand/s
+> enumeration): **1.62x** on random hands and **1.19x** on C(52,7) enumeration,
+> with bit-identical checksums.
 >
 > One older row, hand-building included (was 214), was dropped rather than carried
 > forward, having not been re-measured.
@@ -53,26 +55,27 @@ has branches to be flattered, and the batch path has fewer to flatter.
 `make bench-threads`, same machine, 10 performance cores and 4 efficiency cores.
 This is a deliberately harsher harness than the table above: 16M hands is 128 MB,
 far too much for cache, so it measures a streaming workload rather than a warm one.
-That is why one thread reads 898 here against 1062 above, and it is the more honest
+That is why one thread reads 1430 here against 1553 above, and it is the more honest
 number for a simulation that will not fit in L2.
 
 | threads | scalar | batch | | |
 |---|---|---|---|---|
-| 1 | 382 | 898 | | |
-| 4 | 1509 | 3565 | 3.97x | |
-| 8 | 2970 | 6969 | 7.82x | all performance cores |
-| 14 | 3928 | **9336** | 10.39x | performance + efficiency |
+| 1 | 379 | 1430 | | |
+| 4 | 1468 | 5465 | 3.82x | |
+| 8 | 2590 | 9975 | 6.98x | performance cores |
+| 14 | 3449 | **14307** | 10.00x | performance + efficiency |
 
-Mhand/s. So about **9.3 billion hands a second** on one M4 Pro, 0.107 ns/hand.
+Mhand/s. So about **14.3 billion hands a second** on one M4 Pro, 0.070 ns/hand
+(**1.63x** over the 8801 Mhand/s measured on the previous single-pass NEON batch
+in the same sitting).
 
-Scaling is essentially perfect to 8 threads, then depends entirely on how the work
-is handed out, and that choice is worth more than several rounds of instruction
-tuning:
+Scaling depends heavily on how the work is handed out, and that choice is worth
+more than several rounds of instruction tuning:
 
 | batch, 14 threads | Mhand/s |
 |---|---|
-| even split across threads | 6932 |
-| chunks from an atomic cursor | 9336 |
+| even split across threads | 9811 |
+| chunks from an atomic cursor | **14307** |
 
 An even split gives an efficiency core the same share as a performance core and
 then waits for it, so the whole run finishes at efficiency-core speed and adding
@@ -346,12 +349,12 @@ scores you throw away costs a great deal. The cheap branches stay.
 
 Hold onto that result, because the next section turns it upside down.
 
-### Eight hands at once, where branchless becomes the fast way
+### Eight hands at once, where branchless + deferred rare wins
 
-`evaluate_batch` runs the same evaluator eight hands wide in NEON and is about 2.5x
-faster per hand. Nothing about the poker logic changes: every step is bitwise work
-on 13-bit rank masks, and an AND does not care whether the register holds one hand
-or eight side by side. Three things make that pay rather than merely work.
+`evaluate_batch` runs the same evaluator eight hands wide in NEON and is about 4x
+faster per hand than the scalar path. Nothing about the poker logic changes: every
+step is bitwise work on 13-bit rank masks, and an AND does not care whether the
+register holds one hand or eight side by side. Four ideas make it fly.
 
 **The transpose costs one instruction.** Vector code wants one register holding the
 clubs of eight different hands, another the diamonds, and so on. That is the
@@ -367,39 +370,39 @@ That only falls out because a hand's four suit lanes are contiguous 16-bit words
 which was chosen so that a card's code is its own bit index. The batch path is
 collecting a dividend on a decision made for an unrelated reason.
 
-One instruction is not the same as free, and an earlier draft of this file claimed
-free, which was wrong. Handing the same kernel four *already* transposed suit-major
-arrays and loading them with four plain `vld1q_u16` measures about **6% faster**. So
-the de-interleave is not costless, it is merely much cheaper than the explicit
-swizzle it replaces, which is what the instruction exists for.
+One instruction is not the same as free: feeding the same deferred-rare kernel four
+*already* transposed suit-major arrays through four plain `vld1q_u16` measures
+about **10% faster** (~1720 Mhand/s vs ~1560 Mhand/s). A caller that generates its
+own hands (such as an equity simulator) can store them suit-major to claim that
+gain; the public API takes ordinary `Hand`s so callers do not have to manage four
+arrays.
 
-There is a practical consequence for a caller that generates its own hands, such as
-an equity simulator: storing them suit-major, as four arrays rather than one array
-of `Hand`, buys that 6%. It is not offered here because it makes a worse API for
-everyone who simply has a `Hand`, and because 6% is not worth two entry points.
+**Two-pass branchless deferred-rare removes both wasted work and branch mispredicts.**
+In a single-pass eight-wide kernel, guarding the flush block (`widest >= 5`) still
+mispredicts on `1 - 0.9694^8 = 22%` of random batches, while full house (2.60%) and
+quads (0.17%) execute ~19 NEON instructions on 100% of batches for only 2.76% of
+hands. Instead, `evaluate_batch` walks L1-resident chunks of 1024 hands in two passes:
 
-**The rejected design becomes the winning one.** Eight hands in one register
-disagree about their category, so there is nothing to branch on: the cascade has to
-become a chain of `bsl` selects that computes a candidate for every category. That
-is precisely the design measured at less than half speed above. But scalar, that
-wasted work serves one hand; here it serves eight. The arithmetic that sank it is
-what makes it win. Going wide does not just make the same algorithm faster, it
-changes which algorithm is best.
+1. **Pass 1 (100% branchless):** scores High Card, One Pair, Two Pair, Trips and
+   Straight (94.2% of hands) directly into `out`. Suit counts (each `0..7`) are
+   packed two suits per register with `vpaddq_u8` and tested for `>= 5` on the
+   integer ALU via `(cm64 + 0x0303...) & 0x0808...`; full house and quads are
+   detected via `vqmovn_u16((threes & has_pair_lo) | quads)`. Flagged batch
+   indices are appended branchlessly into two separate stack queues (`n += (mask != 0)`).
+2. **Pass 2 (separate typed queues, compacted into NEON 8-wide):** keeping
+   Flush/Straight Flush (3.06%) separate from Full House/Quads (2.76%) avoids a
+   53/47 branch mispredict between them. Each queue gathers only its rare hands
+   (still hot in L1) and scores them eight at a time with dedicated NEON kernels
+   (`evaluate8_known_flush`, `evaluate8_known_fhq`), falling back to specialized
+   scalar helpers for the `<8` remainder.
 
-**Branches come back, per batch instead of per hand.** A lane cannot branch, but
-eight lanes can agree that none of them needs the rare work, and a horizontal max
-is cheap. A flush is 3.06% of hands, so 0.969⁸ = 78% of batches contain no flush at
-all and skip 37 instructions of flush handling. Worth about 13%.
-
-The frequency matters more than it looks. The same trick over the multiples block
-is not a smaller win, it is a 27% **loss**: trips or better is 7.6% of hands, so
-0.924⁸ = 53% of batches skip, which is a coin flip, and a coin flip is the one
-thing a branch predictor can do nothing with. Per-batch guards pay at low
-frequencies and hurt at middling ones.
-
-Getting the flush work into one skippable block needs it moved to the *end* of the
-select chain, after quads and the full house. That is legal for the same reason the
-scalar path can return early on a flush: seven cards cannot hold both.
+**Packing scores stays in 16-bit lanes.** Instead of widening `category`, `primary`,
+and `secondary` to two `uint32x4_t` vectors (11 ops + 2 `st1`s), `vstore_scores`
+builds the low and high halfwords with two shift-left-inserts (`vsliq_n_u16`) and
+interleaves them directly to memory with `vst2q_u16` (3 ops + 1 `st2`). Together
+with the NEON subtrahend trick for `secondary` (`trimmed & (trimmed + no_3p)`) and
+zero-shift straight extraction (`0x4000 >> clz(tops)`), this cuts the hot loop by
+over 15 instructions per 8 hands.
 
 The two paths are one algorithm, so `make test` cross-checks every one of the
 133,784,560 scores from the batch path against the scalar path, and only then

@@ -16,9 +16,11 @@ The target caller is an equity simulator, so there are two entry points:
 
 - `evaluate(Hand)`, one hand, scalar.
 - `evaluate_batch(const Hand*, Score*, size_t)`, eight hands per iteration in
-  NEON, with a scalar tail for any remainder under eight. About 2.5x the
-  per-hand throughput of the scalar path, and the one to use if hands arrive in
-  bulk.
+  NEON (two-pass branchless deferred-rare over 1024-hand L1 chunks, with
+  compacted NEON Pass 2 for Flushes and Full House / Quads), with a scalar tail
+  for any remainder under eight. About 4x the per-hand throughput of the scalar
+  path (~1550 Mhand/s single-core, ~14.3B hands/s on 14 cores), and the one to
+  use if hands arrive in bulk.
 
 They are two spellings of **one algorithm**, not two implementations, and that is
 the rule to hold: any change to the category cascade or the kicker packing has to
@@ -109,15 +111,18 @@ and there the same work serves eight hands. Do not "fix" the batch kernel by
 making it branchy per lane, and do not port its select chain back to the scalar
 path.
 
-**Per-batch guards pay at low frequencies, not middling ones.** A whole batch can
-branch even though a lane cannot. The flush block is guarded by one `vmaxvq` over
-the suit counts and is worth about 13%, because a flush is 3.06% of hands so
-0.969^8 = 78% of batches skip it and the predictor gets that right nearly four
-times in five. The same guard over the multiples block measured **27% slower**:
-trips or better is 7.6%, so 0.924^8 = 53% skip, which is a coin flip, and a coin
-flip is the one thing a branch predictor can do nothing with. Straights (4.62%,
-so 68/32) are in the same unhelpful region. Do not add more guards without
-checking which side of that line the frequency falls on.
+**Two-pass deferred-rare beats per-batch guards.** Guarding flushes per 8-hand
+batch (`if (widest >= 5)`) still mispredicts 22% of random batches, while full
+house (2.60%) and quads (0.17%) execute ~19 NEON ops on every batch for 2.76% of
+hands. Instead, Pass 1 stays 100% branchless over 1024-hand L1 chunks (handling
+High Card, Pair, Two Pair, Trips and Straight) and records rare batch masks
+branchlessly (`n += (mask != 0)`) into two separate queues: Flush/SF (3.06%) and
+Full House/Quads (2.76%). Keeping the two queues separate is load-bearing — a
+single combined queue hits a 53/47 branch mispredict in Pass 2 (~250 Mhand/s
+slower). Compacting each queue into 8-wide NEON Pass 2 (`evaluate8_known_flush`,
+`evaluate8_known_fhq`) brings Pass 2 overhead down to ~0.06 ns/hand. Deferring
+straights too (4.62%) measured slower (~5% loss) because straight detection
+already pays most of the cost in Pass 1.
 
 **The scalar path is mispredict-bound, not issue-bound, so do not trade a branch
 for instructions.** This is the most useful thing to know before optimising it
@@ -141,7 +146,11 @@ splitting the straight into predicate plus extractor so only real straights pay
 the `clz` (-3.5%, seven instructions cheaper and still slower); merging the flush,
 trips and straight tests into one branch (-22%); building the tail's two kicker
 chains side by side to halve its dependency depth (-5.0%, which is what says
-throughput-bound rather than latency-bound).
+throughput-bound rather than latency-bound); moving scalar bare trips into the
+tail to cut the multiples branch from 7.6% to 2.76% (-3.8% alternating, the
+extra `quads` + category select in the tail offset the saved mispredicts);
+single-`fmov` combined flush+FHQ queue in Pass 1 (-17% with 1 queue, neutral
+with 2 queues).
 
 ## Changing the evaluator
 
