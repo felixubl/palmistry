@@ -744,15 +744,17 @@ earlier `vmaxvq` flush guard) is the one part of the batch path for which no pri
 art turned up.
 
 **[wide-hand-eval](https://github.com/SavaGlavan/wide-hand-eval) by SavaGlavan
-arrived at essentially this kernel independently, and did so while this was being
-written.** Its most recent commit is 2026-07-15. It is Rust on AVX-512, batching
-sixteen hands, and it is the same design in the parts that matter: verified from
+uses essentially the same kernel, and landed shortly before this batch path.** Its
+commit is dated 2026-07-15, fifteen days before `palmistry`'s 8-wide NEON batch path
+(2026-07-30), though our no-LUT scalar core dates from 2026-05-08. It is Rust on
+AVX-512, batching sixteen hands, and matches in the parts that matter: verified from
 source, it `transmute`s a `u64x16` of hands into a `u16x64`, which is the same
 16-bit suit-lane layout; it detects flushes with `count_ones()`, `simd_ge(splat(5))`
 and a `select`, which is the same per-lane popcount and threshold; it folds suits
-with `x | x >> 32` then `| >> 16`; and it carries no tables. Two people reaching the
-same place from different instruction sets in the same month is the strongest
-evidence available that the design is the natural one rather than a clever one.
+with `x | x >> 32` then `| >> 16`; and it carries no tables. Landing on the same
+structure in the same month is not especially surprising: it is a straightforward
+layout for wide SIMD, and AI-assisted development tends to converge on the same
+prior tricks anyway.
 
 The instructive difference is the transpose. x86 has no four-way de-interleaving
 load, so wide-hand-eval spells it out as `simd_swizzle!` over indices
