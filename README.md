@@ -21,7 +21,7 @@ can measure that makes it the fastest table-free 7-card evaluator available.
 The techniques it uses are mostly not mine. See [Prior art](#prior-art) at the
 bottom, which is the most important section in this file.
 
-## The numbers
+## Benchmarks
 
 Apple M4 Pro, one core, evaluating prebuilt `Hand`s (`make bench`):
 
@@ -146,7 +146,7 @@ table:
 inline Hand card_bit(Card card) { return Hand(1) << card; }
 ```
 
-### Counting ranks without counting anything
+### Counting rank multiplicities
 
 You need to know which ranks appear twice, three times, four times. The obvious
 way is to loop over seven cards and tally.
@@ -237,9 +237,7 @@ almost no hand reads. A hit lane also comes back all-ones rather than as a singl
 bit part-way up the lane, which puts `ctz` exactly on the lane boundary and saves
 realigning it.
 
-### The score is a number that already sorts correctly
-
-This is the idea the whole design rests on.
+### Bitmask score encoding
 
 A score has to answer "which hand wins", so the natural encoding is a category
 followed by the tie-breaking ranks in descending order. Store those ranks as
@@ -256,10 +254,9 @@ A K 9 5 2:  1  1  0  0  0  1  0  0  0  1  0  0  1   = 6281
 A K 9 6 4:  1  1  0  0  0  1  0  0  1  0  1  0  0   = 6292
 ```
 
-6292 beats 6281, and the six beating the five is exactly why. This is not a
-coincidence. Comparing two binary numbers means finding the highest bit where
-they differ, and comparing two poker hands means finding the highest rank where
-they differ. They are the same operation. As long as both masks hold the same
+6292 beats 6281 because the six beats the five. Comparing two binary numbers means
+finding the highest bit where they differ, and comparing two poker hands means
+finding the highest rank where they differ. As long as both masks hold the same
 number of bits, integer order *is* poker order.
 
 So a score packs a category and two rank masks:
@@ -288,7 +285,7 @@ becomes the oldest trick in the book, clearing the lowest set bit:
 inline uint16_t drop_low(uint16_t mask) { return mask & (mask - 1); }
 ```
 
-### One block for five sixths of all hands
+### Shared tail for high card, one pair, and two pair
 
 Two pair, one pair and high card are 84.7% of all hands. Written the obvious way
 that is three branches and three different kicker routines. But once straight
@@ -321,7 +318,7 @@ a 0/1 register instead of twice into two selects.
 
 No data-dependent branch, and five sixths of all hands leave through it.
 
-### Trips leave one step earlier, on purpose
+### Handling trips earlier
 
 Trips used to come through that block too, which is what the old
 `2 * (threes != 0)` term in the category was for. It no longer does, and the
@@ -339,7 +336,7 @@ That has a pleasant knock-on effect. Trips can no longer reach the common tail, 
 the tail's category loses a term and its two remaining terms are exactly
 `popcount(primary)`.
 
-### What is deliberately *not* branchless
+### Why the scalar path keeps its branches
 
 The obvious next step is to go fully branchless: compute a candidate score for
 all nine categories and take the maximum. I tried it *one hand at a time*. It runs
@@ -349,9 +346,7 @@ the next section works out.) The branches for the rare categories are predicted 
 because they are rare, so they cost close to nothing, while computing eight
 scores you throw away costs a great deal. The cheap branches stay.
 
-Hold onto that result, because the next section turns it upside down.
-
-### Eight hands at once, and deferring the rare hands
+### Batching eight hands in NEON
 
 `evaluate_batch` runs the same evaluator eight hands wide in NEON and is about 4x
 faster per hand than the scalar path. Nothing about the poker logic changes: every
@@ -407,7 +402,7 @@ The two paths are one algorithm, so `make test` cross-checks every one of the
 counts the histogram. They agree exactly, including the scalar fallback that
 handles any remainder under eight.
 
-## Performance, honestly
+## Comparison with other evaluators
 
 ![Throughput vs lookup table size and multi-core streaming crossover](assets/pareto_crossover.svg)
 
@@ -431,18 +426,16 @@ clones the four external repositories, builds them and runs the harness. It is n
 | [ACE_eval](https://github.com/ashelly/ACE_eval) | 209 | 4.78 | 0 B |
 | [phevaluator](https://github.com/HenryRLee/PokerHandEvaluator) | 97 | 10.28 | ~150 KB |
 
-Agreement was checked, not assumed: zero category disagreements against ACE over
+Agreement was checked directly: zero category disagreements against ACE over
 131,072 hands, and zero *ordering* disagreements against every rival (and against
 the 130 KB table below) over 4M random hand pairs. Ordering rather than equality is
 the right test, since every evaluator encodes its scores differently and only the
-induced order has to match. A fast wrong answer is not a result.
+induced order has to match.
 
 Each rival gets its own best entry point. ACE ships six variants and its README
 names `ace_eval_decompress.c` as the fastest; that is also the table-free one, and
 it measured 3.4x its siblings here, so the choice is not close. SKPokerEval uses
 `SevenEval::GetRank`, and phevaluator exposes one 7-card function.
-
-Three things worth taking from that table.
 
 **Against the other table-free evaluator, this one is 2.0x faster one hand at a
 time and 7.6x faster in bulk.** ACE's own published figure is 72 Mhps, measured on
@@ -454,10 +447,10 @@ earlier single-pass NEON version trailed OMPEval by 1.5x (1018 vs 1560). Moving 
 rare hands into a second pass closed almost all of that gap on one core, and as the
 next section shows, flips it once you run across multiple cores.
 
-The honest caveat stays: `evaluate_batch` needs hands in blocks of eight, so a
-caller with strictly one hand at a time still faces 3.8x against OMPEval (421 vs
-1606). On the other hand, OMPEval has no batch API and its dependent table reads do
-not vectorise the way bit ops do.
+One caveat: `evaluate_batch` needs hands in blocks of eight, so a caller with
+strictly one hand at a time still faces 3.8x against OMPEval (421 vs 1606). On the
+other hand, OMPEval has no batch API and its dependent table reads do not vectorise
+the way bit ops do.
 
 **Having a table does not automatically make an evaluator faster.** SKPokerEval
 (172 KB) and phevaluator (~150 KB) both carry sizable tables and are 2.6x and 16.4x
@@ -656,13 +649,13 @@ up by Fabian Giesen in
 [SIMD transposes 2](https://fgiesen.wordpress.com/2013/08/29/simd-transposes-2/)
 (2013), and is not claimed here.
 
-What he does *not* do is guard a rare block on a whole-batch test. There is no
+What he does *not* do is pull rare categories out of the main SIMD loop. There is no
 `any(`/`all(` anywhere in his evaluator, every `max` is component-wise rather than
 horizontal, and his own pre-branchless ancestor's `if (flushes) { ... }` was deleted
-outright when it was vectorised rather than converted into a lane-population test,
-so the wasted work is never clawed back. The `vmaxvq` guard over the flush block
-here, and the finding that such a guard pays at 3% frequency and costs 27% at 7.6%,
-is the one part of the batch path for which no prior art turned up.
+outright when it was vectorised, so the wasted work is never clawed back. Deferring
+flushes, full houses, and quads into separate second-pass queues (replacing an
+earlier `vmaxvq` flush guard) is the one part of the batch path for which no prior
+art turned up.
 
 **[wide-hand-eval](https://github.com/SavaGlavan/wide-hand-eval) by SavaGlavan
 arrived at essentially this kernel independently, and did so while this was being
@@ -693,7 +686,7 @@ in 16-bit groups)" immediately above `__m128i mData`, so it has the 16-bit strid
 and SIMD in the same struct, and still every intrinsic it uses works within a single
 hand. The prerequisites existed and went unused.
 
-Honest limits on that search: Two Plus Two's evaluator mega-thread, poker-ai.org,
+Limits of that search: Two Plus Two's evaluator mega-thread, poker-ai.org,
 r/simd and Stack Overflow were swept and are clean, but zekyll's own OMPEval
 announcement thread is unreachable, and X, Discord, Usenet and non-English forums
 were not searched. Steve Brecher's HandEval was never inspected. "No prior art
