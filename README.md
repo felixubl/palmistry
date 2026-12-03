@@ -293,22 +293,22 @@ table-free. [`compact/compact.hpp`](compact/compact.hpp) collects five minimal
 variants (`make compact` checks all five bit-for-bit across all 133,784,560
 hands and benchmarks them together against `evaluator.hpp`).
 
-![Code size vs throughput for compact zero-table evaluators](assets/compact_evaluators.svg)
+![Code size vs throughput for compact zero-table evaluators](assets/palmistry_compact.svg)
 
 Measured on Apple M4 Pro (`make compact`, 128k random hands x 128 passes,
 medians of 11 alternating rounds):
 
-| evaluator | LOC | portability | `.text` | median Mhand/s | best Mhand/s | ns/hand |
-|---|---:|---|---:|---:|---:|---:|
-| `eval_micro14` | 14 | pure C++ (no SIMD, no popcount) | 472 B | 338 | 345 | 2.96 |
-| `eval_fpu_portable` | 17 | pure C++20 (zero `__builtin_*`) | 544 B | 311 | 317 | 3.22 |
-| `eval_compact_scalar` | 21 | arm64 NEON flush + scalar body | 448 B | 389 | 398 | 2.57 |
-| **`eval_autovec`** | **28** | **pure standard C++20 (`<bit>`)** | — | **927** | **969** | **1.08** |
-| `eval_tiny_neon_batch` | 38 | single-pass branchless NEON | — | 968 | 1009 | 1.03 |
-| `palmistry`, `evaluate` | 110 | arm64 NEON flush + scalar | — | 426 | 433 | 2.35 |
-| `palmistry`, `evaluate_batch` | 220 | two-pass deferred NEON | — | 1562 | 1664 | 0.64 |
+| evaluator | symbol | LOC | portability | `.text` | median Mhand/s | best Mhand/s | ns/hand |
+|---|---|---:|---|---:|---:|---:|---:|
+| **Palmistry-Thumbprint** | `eval_micro14` | 14 | pure C++ (no SIMD, no popcount) | 472 B | 338 | 345 | 2.96 |
+| **Palmistry-Mantissa** | `eval_fpu_portable` | 17 | pure C++20 (zero `__builtin_*`) | 544 B | 311 | 317 | 3.22 |
+| **Palmistry-Palmlet** | `eval_compact_scalar` | 21 | arm64 NEON flush + scalar body | 448 B | 389 | 398 | 2.57 |
+| **Palmistry-Cleanhand** | `eval_autovec` | **28** | **pure standard C++20 (`<bit>`)** | — | **927** | **969** | **1.08** |
+| **Palmistry-Flatline** | `eval_tiny_neon_batch` | 38 | single-pass branchless NEON | — | 968 | 1009 | 1.03 |
+| **Palmistry** (scalar) | `evaluate` | 110 | arm64 NEON flush + scalar | — | 426 | 433 | 2.35 |
+| **Palmistry** (batch) | `evaluate_batch` | 220 | two-pass deferred NEON | — | 1562 | 1664 | 0.64 |
 
-### 14 lines, 472 bytes, no popcount (`eval_micro14`)
+### 14 lines, 472 bytes, no popcount (Palmistry-Thumbprint / `eval_micro14`)
 
 To eliminate both NEON and `__builtin_popcount` from flush detection, set bit 15
 of every 16-bit suit lane before subtracting `0x0001000100010001ull`. Because
@@ -343,7 +343,7 @@ uint32_t eval_micro14(uint64_t h) noexcept {
 That 14-line function compiles to 472 bytes of machine code with zero data and
 runs faster than both `ACE_eval` (203 Mhand/s) and `phevaluator` (91 Mhand/s).
 
-### Borrowing the FPU normalizer (`eval_fpu_portable`)
+### Borrowing the FPU normalizer (Palmistry-Mantissa / `eval_fpu_portable`)
 
 If you also want to remove `__builtin_clz` and `__builtin_ctzll`, every CPU's
 floating-point unit already contains a dedicated priority encoder to normalize
@@ -353,7 +353,7 @@ IEEE-754 mantissas. Converting a positive 13-bit integer `x` to `float` writes
 standard C++20 alone. Paired with a three-ternary suit finder, `eval_fpu_portable`
 uses zero compiler builtins and still hits **311 Mhand/s** in 17 lines.
 
-### 28 lines of portable C++20 at nearly 1 billion hands/s (`eval_autovec`)
+### 28 lines of portable C++20 at nearly 1 billion hands/s (Palmistry-Cleanhand / `eval_autovec`)
 
 The sharpest knee on the code-size curve is `eval_autovec` (33.1 Mhand/s per
 line of code). It uses zero platform intrinsics, only `<bit>` (`std::popcount`,
@@ -388,7 +388,7 @@ real, exact evaluator for **every memory tier** (0 B registers, 8 KB, 130 KB L1D
 widely used external evaluators (`OMPEval`, `SKPokerEval`, `ACE_eval`,
 `phevaluator`) plus a TwoPlusTwo-style 130 MB 7-step chase model.
 
-![Throughput vs lookup table size and multi-core streaming crossover](assets/memory_tiers.svg)
+![Throughput vs lookup table size and multi-core streaming crossover](assets/palmistry_memory_tiers.svg)
 
 Reproduce everything in this section with `compare/run.sh`, which clones the
 four external repositories, builds everything with `-O3 -mcpu=native -flto` so
@@ -404,25 +404,25 @@ for the DRAM-sized tables so they actually miss L2:
 
 | evaluator | origin | table size | memory tier | Mhand/s | ns/hand |
 |---|---|---:|---|---:|---:|
-| **L1 Eq-Class LUT (batch8 SoA)** | **ours** | **130 KB** | L1D (114 KB hot) | **2,181** | **0.46** |
-| **L2 1-load Sidon LUT (batch8 SoA)** | **ours** | **14.9 MB** | L2 | **1,994** | **0.50** |
-| **`palmistry, evaluate_batch` (NEON)** | **ours** | **0 B** | registers | **1,667** | **0.60** |
-| **L1 Eq-Class LUT (scalar)** | **ours** | **130 KB** | L1D | **1,592** | **0.63** |
+| **Palmistry-Cufflink** (L1 Eq-Class batch8) | **ours** | **130 KB** | L1D (114 KB hot) | **2,181** | **0.46** |
+| **Palmistry-Sidon** (L2 1-load Sidon batch8) | **ours** | **14.9 MB** | L2 | **1,994** | **0.50** |
+| **Palmistry** (`evaluate_batch`, NEON) | **ours** | **0 B** | registers | **1,667** | **0.60** |
+| **Palmistry-Cufflink** (scalar) | **ours** | **130 KB** | L1D | **1,592** | **0.63** |
 | [OMPEval](https://github.com/zekyll/OMPEval) | external | ~200 KB | L1D / L2 | 1,568 | 0.64 |
-| **`palmistry, eval_autovec` (28 LOC)** | **ours** | **0 B** | registers | **964** | **1.04** |
+| **Palmistry-Cleanhand** (`eval_autovec`, 28 LOC) | **ours** | **0 B** | registers | **964** | **1.04** |
 | [SKPokerEval](https://github.com/kennethshackleton/SKPokerEval) | external | 172 KB | L2 | 612 | 1.63 |
-| **`palmistry` + 8 KB `STRAIGHT`** | **ours** | **8 KB** | L1D | **537** | **1.86** |
-| **`palmistry, evaluate` (scalar)** | **ours** | **0 B** | registers | **422** | **2.37** |
-| **`palmistry, eval_micro14` (14 LOC)** | **ours** | **0 B** | registers | **322** | **3.11** |
-| **Real `C(52,7)` dict (prefetch32)** | **ours** | **268 MB** | DRAM | **312** | **3.20** |
-| **Real `C(52,7)` dict (4-way)** | **ours** | **268 MB** | DRAM | **288** | **3.48** |
+| **Palmistry** + 8 KB `STRAIGHT` | **ours** | **8 KB** | L1D | **537** | **1.86** |
+| **Palmistry** (`evaluate`, scalar) | **ours** | **0 B** | registers | **422** | **2.37** |
+| **Palmistry-Thumbprint** (`eval_micro14`, 14 LOC) | **ours** | **0 B** | registers | **322** | **3.11** |
+| **Palmistry-Phonebook** (`C(52,7)` prefetch32) | **ours** | **268 MB** | DRAM | **312** | **3.20** |
+| **Palmistry-Phonebook** (`C(52,7)` 4-way) | **ours** | **268 MB** | DRAM | **288** | **3.48** |
 | [ACE_eval](https://github.com/ashelly/ACE_eval) | external | 0 B | registers | 203 | 4.93 |
 | [phevaluator](https://github.com/HenryRLee/PokerHandEvaluator) | external | ~150 KB | L1D / L2 | 91 | 10.95 |
 | TwoPlusTwo-style (7-step chase) | external model | 130 MB | DRAM | 26.1 | 38.35 |
 
 What each memory tier actually looks like when you try to maximize it:
 
-- **0 B (registers): `palmistry, evaluate_batch` (1,667 Mhand/s).**
+- **0 B (registers): Palmistry (`evaluate_batch`, 1,667 Mhand/s).**
   On this sitting it beats `ACE_eval` (the other table-free evaluator) by 8.2x,
   beats `SKPokerEval` (172 KB) by 2.7x, beats `phevaluator` (~150 KB) by 18.3x,
   and edges past `OMPEval` (~200 KB, 1,568 Mhand/s) with zero bytes of tables.
@@ -435,7 +435,7 @@ What each memory tier actually looks like when you try to maximize it:
   NEON has no 13-bit gather instruction, so breaking eight vector lanes into
   eight scalar loads costs more than computing straights in four vector ops.
 
-- **L1D tier (130 KB): our Equivalence-Class row-displaced LUT (2,181 Mhand/s).**
+- **L1D tier (130 KB): Palmistry-Cufflink (2,181 Mhand/s).**
   To beat 0 B NEON on one warm core, a table has to replace the entire non-flush
   evaluation with one or two array reads and still fit in a 128 KB L1D cache.
   There are 49,205 distinct 7-card rank multisets (indexed by additive rank
@@ -448,7 +448,7 @@ What each memory tier actually looks like when you try to maximize it:
   struct-of-arrays rank keys with deferred flushes, it hits **2,181 Mhand/s**
   (0.46 ns/hand), the fastest single-core CPU evaluator in the shootout.
 
-- **L2 tier (14.9 MB): our real 1-load direct Sidon-4 LUT (1,994 Mhand/s).**
+- **L2 tier (14.9 MB): Palmistry-Sidon (1,994 Mhand/s).**
   If you allow L2 cache instead of L1, you can drop the offset table and row
   indirection completely. Using compact collision-free Sidon-4 rank keys
   (`{0, 1, 5, 22, 98, 453, 2031, 8698, 22854, 83661, 262349, 636345, 1479181}`),
@@ -459,7 +459,7 @@ What each memory tier actually looks like when you try to maximize it:
   flight, it reaches **1,994 Mhand/s** (0.50 ns/hand) — fast, and still slightly
   slower than two L1 hits (2,181 Mhand/s).
 
-- **DRAM tier (268 MB): our real `C(52,7)` dictionary (312 Mhand/s).**
+- **DRAM tier (268 MB): Palmistry-Phonebook (312 Mhand/s).**
   A full dictionary of every 7-card hand is often assumed to be the theoretical
   speed ceiling. In `compare/shootout.cpp`, `palmistry` populates the actual
   133,784,560-entry (268 MB) combinadic table in ~0.23 seconds at startup. Even
@@ -479,7 +479,7 @@ Warm single-core benchmarks favor L1 and L2 tables. On a streaming workload
 (16M hands = 128 MB, 8 passes, dynamic chunks from an atomic cursor), we ran all
 four fast CPU designs from 1 to 14 threads (`compare/run.sh`):
 
-| threads | `palmistry` (0 B, ours) | L1 Eq-Class (130 KB, ours) | OMPEval (~200 KB, ext) | L2 1-load (14.9 MB, ours) | 0 B vs OMPEval |
+| threads | Palmistry (0 B, ours) | Palmistry-Cufflink (130 KB, ours) | OMPEval (~200 KB, ext) | Palmistry-Sidon (14.9 MB, ours) | 0 B vs OMPEval |
 |---:|---:|---:|---:|---:|---:|
 | 1 | 1,484 | 1,668 | 1,540 | 1,342 | 0.96x |
 | 2 | 2,873 | 3,041 | 3,025 | 2,605 | 0.95x |
@@ -509,11 +509,11 @@ live in `compare/shootout.cpp`.
 
 ---
 
-## On the GPU (Apple Metal)
+## On the GPU (Palmistry-Furnace, Apple Metal)
 
 Lookup tables do poorly on GPUs because random reads thrash small per-core
 caches and stall warps. The small 100% branchless zero-table evaluator (the same
-~35-line core behind `eval_autovec` and `eval_tiny_neon_batch`) has the opposite
+~35-line core behind `Palmistry-Cleanhand` and `Palmistry-Flatline`) has the opposite
 profile: every thread runs in 16-bit registers with no shared lookup memory and
 no branch divergence. The 64-bit `Hand` layout also maps straight onto a Metal
 `ushort4` (`s.x`, `s.y`, `s.z`, `s.w` are the four suits), so loading a hand
@@ -523,7 +523,7 @@ into four suit registers takes no shifts or masks.
 algorithm on Apple Silicon over zero-copy unified memory and measures four
 workloads, from memory-bound streaming up to pure in-register compute:
 
-![CPU to Apple Metal GPU throughput scaling](assets/cpu_to_gpu.svg)
+![CPU to Apple Metal GPU throughput scaling](assets/palmistry_gpu.svg)
 
 Measured on Apple M4 Pro (`make gpu`, medians over 9–11 runs; every kernel
 verified against the CPU evaluator with zero mismatches):
@@ -610,18 +610,19 @@ Where search and ML actually help is either **offline** or **one street earlier*
   benchmarked a full suite of models in [`ml/`](ml/README.md) targeting two
   separate goals: maximum accuracy and minimum size/latency on CPU.
 
-### Learned flop equity: best accuracy vs. smallest fast model (`ml/`)
+### Cartomancy: learned flop equity (`ml/`)
 
-Every matchup `(H0, H1, V0, V1, B0, B1, B2)` is canonicalized under the full
-48x symmetry group `S_4 × Z_2` before splitting, training, or inference: suits
-are relabeled canonically (`S_4`), and the two players are oriented so
-`eval5(H, B) >= eval5(V, B)` (`Z_2`, flipping `eq -> 1 - eq` on return). Suit-isomorphic
-chops return exact `0.5` directly. Train (200M exact matchups across two Metal
-GPU shards), val (500k), and test (1,000,000) are partitioned by canonical 42-bit
-key hash so no suit permutation or Hero/Villain swap of a test matchup ever
-enters training.
+If `Palmistry` reads the finished 7-card hand, `Cartomancy` reads the two cards
+that have not been dealt yet. Every matchup `(H0, H1, V0, V1, B0, B1, B2)` is
+canonicalized under the full 48x symmetry group `S_4 × Z_2` before splitting,
+training, or inference: suits are relabeled canonically (`S_4`), and the two
+players are oriented so `eval5(H, B) >= eval5(V, B)` (`Z_2`, flipping
+`eq -> 1 - eq` on return). Suit-isomorphic chops return exact `0.5` directly.
+Train (200M exact matchups across two Metal GPU shards), val (500k), and test
+(1,000,000) are partitioned by canonical 42-bit key hash so no suit permutation
+or Hero/Villain swap of a test matchup ever enters training.
 
-![Learned flop equity Pareto frontier and CPU latency](assets/flop_equity_pareto.svg)
+![Cartomancy Pareto frontier and CPU latency](assets/cartomancy_pareto.svg)
 
 Controlled ablations on 4M matchups (~1.7M params each) established what matters
 before scaling:
@@ -646,7 +647,7 @@ before scaling:
   flops vs `0.0758%` on seen flops (`+0.0096%` gap), confirming the network
   learns poker combinatorics rather than board memorization.
 
-![Flop equity stratified error breakdown and ablations](assets/flop_equity_diagnostics.svg)
+![Cartomancy stratified error breakdown and ablations](assets/cartomancy_diagnostics.svg)
 
 For reference, one single runout out of 990 equals **`0.1010%`** (`1/990`). On
 the same 1,000,000 test set, with-replacement Monte Carlo achieves `2.914%` MAE
@@ -656,29 +657,29 @@ at `K=100`, `1.303%` at `K=500`, `0.926%` at `K=990`, and `0.291%` at `K=10,000`
 
 | model | features | params | fp16 size | test MAE | RMSE | P99 | Max | `<= 1` runout | MC equiv `K` |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `champ_static_v2` | `static` + cards (**0 turn evals**) | 9.87M | 19.2 MB | **0.0150%** | 0.0283% | **0.100%** | 2.97% | 99.03% | 3.76M |
-| `champ_full_v2` | `full` + 13-rank Turn1 | 9.89M | 19.2 MB | **0.0148%** | 0.0276% | 0.104% | 1.98% | 98.93% | 3.86M |
-| `champ_full_xl_v2` | `full` + Turn1 (`W=640, L=8`) | 20.22M | 39.4 MB | **0.0145%** | 0.0266% | **0.099%** | **1.88%** | 99.06% | 4.04M |
-| **3-Model Ensemble** | `static_v2 + full_v2 + full_xl_v2` | 39.98M | 77.7 MB | **0.0105%** | **0.0211%** | **0.078%** | 1.97% | **99.48%** | **7.64M** |
+| **Cartomancy-ZeroPly** | `static` + cards (**0 turn evals**) | 9.87M | 19.2 MB | **0.0150%** | 0.0283% | **0.100%** | 2.97% | 99.03% | 3.76M |
+| **Cartomancy-Augur** | `full` + 13-rank Turn1 | 9.89M | 19.2 MB | **0.0148%** | 0.0276% | 0.104% | 1.98% | 98.93% | 3.86M |
+| **Cartomancy-Pythia** | `full` + Turn1 (`W=640, L=8`) | 20.22M | 39.4 MB | **0.0145%** | 0.0266% | **0.099%** | **1.88%** | 99.06% | 4.04M |
+| **Cartomancy-Fates** (3-ens) | ZeroPly + Augur + Pythia | 39.98M | 77.7 MB | **0.0105%** | **0.0211%** | **0.078%** | 1.97% | **99.48%** | **7.64M** |
 
 **Goal 2 — Smallest best-performing models (standalone C++17 NEON & Apple AMX, [`ml/flop_equity_eval.hpp`](ml/flop_equity_eval.hpp)):**
 
 Benchmarked end-to-end on Apple M4 Pro on raw uncanonicalized deals (including
 canonicalization and feature extraction) in the same process as exact 990-runout
-CPU (`palmistry` 8-wide NEON: **1,807–1,888 ns** 1-core, **6.18–6.41 M/s**
+CPU (`Palmistry` 8-wide NEON: **1,807–1,888 ns** 1-core, **6.18–6.41 M/s**
 14-core):
 
 | model | features | params | int8 / fp16 size | fp16 MAE | int8 QAT MAE | P99 | NEON 1c (14c) | AMX 1c (14c) | vs exact 1c |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `p01_nano_1kb_t1` | `micro44_t1` | 1,153 | **1.5** / 2.5 KB | 0.628% | 0.657% | 3.34% | 424 ns (25.7 M/s) | 433 ns (22.0 M/s) | **4.3x** |
-| `p03_tiny_4kb_static` | `compact` (0 turn) | 3,921 | **4.3** / 7.9 KB | 0.609% | 0.640% | 3.98% | **354 ns (30.8 M/s)** | **333 ns (28.0 M/s)** | **5.4x** |
-| `p02_tiny_4kb_t1` | `compact_t1` | 3,961 | **4.4** / 7.9 KB | **0.449%** | **0.464%** | 2.08% | 505 ns (21.8 M/s) | 445 ns (21.0 M/s) | **4.1x** |
-| `p05_micro_16kb_stat` | `compact` (0 turn) | 14,753 | **15.6** / 29.2 KB | 0.339% | 0.358% | 1.79% | 642 ns (15.1 M/s) | **389 ns (20.7 M/s)** | **4.7x** |
-| `p04_micro_16kb_t1` | `compact_t1` | 15,585 | **16.4** / 30.8 KB | **0.275%** | 0.306% | 1.33% | 810 ns (13.3 M/s) | 534 ns (16.1 M/s) | **3.4x** |
-| `p06_l1_64kb_cards` | `cards` (0 feat!) | 77,169 | 78.7 / 151.4 KB | **0.229%** | **0.232%** | 1.40% | 1,620 ns (6.5 M/s) | **400 ns (13.1 M/s)** | **4.5x** |
-| `p08_l1_64kb_full` | `full` (L1D fit!) | 62,273 | 63.2 / **122.3 KB** | **0.154%** | 0.207% | 0.83% | 2,208 ns (4.9 M/s) | **813 ns (5.3 M/s)** | **2.2x** |
-| `p10_l1_128kb_full` | `full` | 135,041 | 135.6 / 264.7 KB | **0.099%** | 0.142% | 0.63% | 4,338 ns (2.5 M/s) | **1,048 ns (5.2 M/s)** | **1.7x** |
-| `p12_l2_512kb_full` | `full` | 499,249 | 478.6 / 943.4 KB | **0.050%** | 0.088% | 0.32% | — | 1,784 ns (3.4 M/s) | 1.0x |
+| **Cartomancy-Pip** | `micro44_t1` | 1,153 | **1.5** / 2.5 KB | 0.628% | 0.657% | 3.34% | 424 ns (25.7 M/s) | 433 ns (22.0 M/s) | **4.3x** |
+| **Cartomancy-Flick** | `compact` (0 turn) | 3,921 | **4.3** / 7.9 KB | 0.609% | 0.640% | 3.98% | **354 ns (30.8 M/s)** | **333 ns (28.0 M/s)** | **5.4x** |
+| **Cartomancy-Peek** | `compact_t1` | 3,961 | **4.4** / 7.9 KB | **0.449%** | **0.464%** | 2.08% | 505 ns (21.8 M/s) | 445 ns (21.0 M/s) | **4.1x** |
+| **Cartomancy-Blink** | `compact` (0 turn) | 14,753 | **15.6** / 29.2 KB | 0.339% | 0.358% | 1.79% | 642 ns (15.1 M/s) | **389 ns (20.7 M/s)** | **4.7x** |
+| **Cartomancy-Glance** | `compact_t1` | 15,585 | **16.4** / 30.8 KB | **0.275%** | 0.306% | 1.33% | 810 ns (13.3 M/s) | 534 ns (16.1 M/s) | **3.4x** |
+| **Cartomancy-Tabula** | `cards` (0 feat!) | 77,169 | 78.7 / 151.4 KB | **0.229%** | **0.232%** | 1.40% | 1,620 ns (6.5 M/s) | **400 ns (13.1 M/s)** | **4.5x** |
+| **Cartomancy-Sleeve** | `full` (L1D fit!) | 62,273 | 63.2 / **122.3 KB** | **0.154%** | 0.207% | 0.83% | 2,208 ns (4.9 M/s) | **813 ns (5.3 M/s)** | **2.2x** |
+| **Cartomancy-Sub1** | `full` | 135,041 | 135.6 / 264.7 KB | **0.099%** | 0.142% | 0.63% | 4,338 ns (2.5 M/s) | **1,048 ns (5.2 M/s)** | **1.7x** |
+| **Cartomancy-Half** | `full` | 499,249 | 478.6 / 943.4 KB | **0.050%** | 0.088% | 0.32% | — | 1,784 ns (3.4 M/s) | 1.0x |
 
 The systems tradeoff is clean and honest: on CPU, compact networks from 4 KB to
 265 KB tap Apple Silicon's AMX matrix units (or panel-packed NEON) to beat exact
