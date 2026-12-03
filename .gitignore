@@ -14,3 +14,5 @@ compile_commands.json
 
 # cross-project comparison clones the rivals it measures against
 compare/rivals/
+__pycache__/
+*.pyc
